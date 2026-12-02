@@ -17,6 +17,11 @@ class GroundingSpaceTest(HyperonTestCase):
             [{"value": S("value")}],
         )
 
+    def test_delete_uninitialized_space_ref(self):
+        space = SpaceRef.__new__(SpaceRef)
+
+        space.__del__()
+
     def test_add(self):
         kb = GroundingSpaceRef()
         kb.add_atom(S("a"))
