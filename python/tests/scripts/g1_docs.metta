@@ -19,10 +19,11 @@
 (: ReturnType Type)
 (: some-func (-> Arg1Type Arg2Type ReturnType))
 
-; `get-doc` function returns a `@doc-formal` expression which contains the full
-; documentation of the atom including user defined description and types.
+; `get-doc` function takes a space and an atom and returns a `@doc-formal`
+; expression which contains the full documentation of the atom including user
+; defined description and types.
 !(assertEqual
-   (get-doc some-func)
+   (get-doc &self some-func)
    (@doc-formal (@item some-func) (@kind function)
                (@type (-> Arg1Type Arg2Type ReturnType))
                (@desc "Test function")
@@ -36,7 +37,7 @@
 (: SomeSymbol SomeType)
 
 !(assertEqual
-   (get-doc SomeSymbol)
+   (get-doc &self SomeSymbol)
    (@doc-formal (@item SomeSymbol) (@kind atom) (@type SomeType)
                (@desc "Test symbol atom having specific type")))
 
@@ -54,7 +55,7 @@
 ; As some-gnd-function is not imported really in this example type is not
 ; available and @doc-formal contains %Undefined% instead.
 !(assertEqual
-   (get-doc some-gnd-atom)
+   (get-doc &self some-gnd-atom)
    (@doc-formal (@item some-gnd-atom) (@kind function)
                (@type %Undefined%)
                (@desc "Test function")
@@ -63,16 +64,15 @@
                         (@param (@type %Undefined%) (@desc "Second argument"))))
                (@return (@type %Undefined%) (@desc "Return value"))))
 
-; If atom is not documented then `get-doc` returns "No documentation"
-; description.
+; If atom is not documented then `get-doc` returns `Empty`.
 !(assertEqual
-   (get-doc NoSuchAtom)
+   (get-doc &self NoSuchAtom)
    Empty)
 
 ; Same result is returned if for instance documentation for the function
 ; application is queried.
 !(assertEqual
-   (get-doc (some-func arg1 arg2))
+   (get-doc &self (some-func arg1 arg2))
    Empty)
 
 ; `help!` function gets the documentation and prints it in a human readable
