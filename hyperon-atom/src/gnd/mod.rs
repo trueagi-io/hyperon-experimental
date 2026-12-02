@@ -100,7 +100,8 @@ pub fn gnd_eq(a: &dyn GroundedAtom, b: &dyn GroundedAtom) -> bool {
     if type_id == b.type_id()
         && (type_id == TypeId::of::<CustomGroundedAtom<Str>>()
             || type_id == TypeId::of::<CustomGroundedAtom<Number>>()
-            || type_id == TypeId::of::<CustomGroundedAtom<Bool>>())
+            || type_id == TypeId::of::<CustomGroundedAtom<Bool>>()
+            || type_id == TypeId::of::<CustomGroundedAtom<LargeInteger>>())
     {
         return false;
     }
@@ -111,7 +112,8 @@ pub fn gnd_eq(a: &dyn GroundedAtom, b: &dyn GroundedAtom) -> bool {
     if typ == ATOM_TYPE_STRING {
         matches!((Str::try_from(a), Str::try_from(b)), (Ok(a), Ok(b)) if a == b)
     } else if typ == ATOM_TYPE_NUMBER {
-        matches!((Number::try_from(a), Number::try_from(b)), (Ok(a), Ok(b)) if a == b)
+        matches!((NumberValue::try_from(a), NumberValue::try_from(b)),
+                 (Ok(a), Ok(b)) if a == b)
     } else if typ == ATOM_TYPE_BOOL {
         matches!((Bool::try_from(a), Bool::try_from(b)), (Ok(a), Ok(b)) if a == b)
     } else {

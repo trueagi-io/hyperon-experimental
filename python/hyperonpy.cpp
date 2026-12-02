@@ -252,6 +252,25 @@ bindings_set_t py_match_(const struct gnd_t *_gnd, const atom_ref_t *_atom) {
     return result_set;
 }
 
+static py::object python_int_type() {
+    return py::reinterpret_borrow<py::object>(reinterpret_cast<PyObject*>(&PyLong_Type));
+}
+
+static long long python_int_as_longlong(const py::int_& value, int& overflow) {
+    long long small = PyLong_AsLongLongAndOverflow(value.ptr(), &overflow);
+    if (PyErr_Occurred()) {
+        throw py::error_already_set();
+    }
+    return small;
+}
+
+static std::string python_signed_integer_bytes(const py::int_& value) {
+    auto integer = python_int_type();
+    size_t bits = integer.attr("bit_length")(value).cast<size_t>();
+    return integer.attr("to_bytes")(value, bits / 8 + 1, "little",
+                                    py::arg("signed") = true).cast<std::string>();
+}
+
 struct Serializer {
     Serializer() {}
     virtual ~Serializer() {}
@@ -297,7 +316,14 @@ struct PythonToCSerializer : public Serializer {
         return this->api->serialize_bool(this->context, v);
     }
     serial_result_t serialize_int(py::int_ v) override {
-        return this->api->serialize_longlong(this->context, v);
+        int overflow;
+        long long small = python_int_as_longlong(v, overflow);
+        if (overflow == 0) {
+            return this->api->serialize_longlong(this->context, small);
+        }
+        std::string bytes = python_signed_integer_bytes(v);
+        return serializer_serialize_bigint(this->api, this->context,
+            reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
     }
     serial_result_t serialize_float(py::float_ v) override {
         return this->api->serialize_double(this->context, v);
@@ -333,6 +359,12 @@ struct CToPythonSerializer {
     }
     static serial_result_t serialize_longlong(void* serializer, long long v) {
         return to_this(serializer)->serializer.serialize_int(v);
+    }
+    static serial_result_t serialize_bigint(void* serializer, const uint8_t* v, size_t len) {
+        py::bytes bytes(reinterpret_cast<const char*>(v), len);
+        py::int_ integer = python_int_type().attr("from_bytes")(
+            bytes, "little", py::arg("signed") = true).cast<py::int_>();
+        return to_this(serializer)->serializer.serialize_int(integer);
     }
     static serial_result_t serialize_double(void* serializer, double v) {
         return to_this(serializer)->serializer.serialize_float(v);
@@ -787,8 +819,19 @@ PYBIND11_MODULE(hyperonpy, m) {
     m.def("atom_bool", [](bool b) {
             return CAtom(atom_bool(b));
         }, "Create bool grounded atom");
-    m.def("atom_int", [](long long n) {
-            return CAtom(atom_int(n));
+    m.def("atom_int", [](py::object value) {
+            auto n = py::reinterpret_steal<py::int_>(PyNumber_Index(value.ptr()));
+            if (!n) {
+                throw py::error_already_set();
+            }
+            int overflow;
+            long long small = python_int_as_longlong(n, overflow);
+            if (overflow == 0) {
+                return CAtom(atom_int(small));
+            }
+            std::string bytes = python_signed_integer_bytes(n);
+            return CAtom(atom_int_from_bytes(
+                reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
         }, "Create int grounded atom");
     m.def("atom_float", [](double d) {
             return CAtom(atom_float(d));
@@ -1198,7 +1241,8 @@ PYBIND11_MODULE(hyperonpy, m) {
         .def("serialize_str", &Serializer::serialize_str, "Serialize string value");
     m.def("atom_gnd_serialize", [](CAtom atom, Serializer& _serializer) -> serial_result_t {
                 CToPythonSerializer serializer(_serializer);
-                return atom_gnd_serialize(atom.ptr(), &PY_C_TO_PYTHON_SERIALIZER, &serializer);
+                return atom_gnd_serialize_with_bigint(atom.ptr(), &PY_C_TO_PYTHON_SERIALIZER,
+                    &serializer, &CToPythonSerializer::serialize_bigint);
             }, "Serializes a grounded atom using the given serializer");
 
     m.def("load_ascii", [](std::string name, CSpace space) {
@@ -1230,20 +1274,21 @@ PYBIND11_MODULE(hyperonpy, m) {
                 }
                 if(str.size() > 0) {
                     atom_t atom;
-                    if (str[0] >= '0' && str[0] <= '9' || str[0] == '-') {
-                        try {
-                            long double ld = std::stold(str);
-                            long long ll = std::stoll(str);
-                            py::object obj;
-                            // separate assignments are needed to get different types
-                            if(ll == ld) {
-                                atom = atom_int(ll);
-                            } else {
-                                atom = atom_float(ld);
+                    if ((str[0] >= '0' && str[0] <= '9') || str[0] == '-' || str[0] == '+') {
+                        atom = atom_int_from_str(str.c_str());
+                        if (atom_is_null(&atom)) {
+                            try {
+                                long double ld = std::stold(str);
+                                long long ll = std::stoll(str);
+                                if (ll == ld) {
+                                    atom = atom_int(ll);
+                                } else {
+                                    atom = atom_float(ld);
+                                }
                             }
-                        }
-                        catch(...) {
-                            atom = atom_sym(str.c_str());
+                            catch (...) {
+                                atom = atom_sym(str.c_str());
+                            }
                         }
                     } else {
                         atom = atom_sym(str.c_str());

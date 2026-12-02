@@ -3,6 +3,9 @@ use hyperon_atom::serial::NullSerializer;
 use hyperon_common::collections::write_mapping;
 
 use bimap::BiMap;
+use hyperon_atom::gnd::number::{Number, NumberValue};
+use num_bigint::BigInt;
+use num_traits::ToPrimitive;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::hash::DefaultHasher;
@@ -196,12 +199,17 @@ impl serial::Serializer for EqualityHasher {
     fn serialize_i64(&mut self, v: i64) -> serial::Result {
         self.0.serialize_i64(v)
     }
+    fn serialize_bigint(&mut self, v: &BigInt) -> serial::Result {
+        match v.to_i64() {
+            Some(small) => self.serialize_i64(small),
+            None => self.0.serialize_bigint(v),
+        }
+    }
     fn serialize_f64(&mut self, v: f64) -> serial::Result {
-        let integer = v as i64;
-        if integer as f64 == v {
-            self.0.serialize_i64(integer)
-        } else {
-            self.0.serialize_f64(v)
+        match NumberValue::from_integral_float(v) {
+            Some(NumberValue::Small(Number::Integer(n))) => self.serialize_i64(n),
+            Some(NumberValue::BigInt(n)) => self.0.serialize_bigint(n.as_ref()),
+            _ => self.0.serialize_f64(v),
         }
     }
     fn serialize_str(&mut self, v: &str) -> serial::Result {
@@ -230,6 +238,12 @@ impl serial::Serializer for Spelling {
         self.0.push(3);
         self.0.extend(v.len().to_le_bytes());
         Ok(self.0.extend(v.bytes()))
+    }
+    fn serialize_bigint(&mut self, v: &BigInt) -> serial::Result {
+        let bytes = v.to_signed_bytes_le();
+        self.0.push(4);
+        self.0.extend(bytes.len().to_le_bytes());
+        Ok(self.0.extend(bytes))
     }
 }
 
@@ -268,6 +282,23 @@ mod test {
         let id = storage.insert(atom.clone());
         assert!(id.is_ok());
         assert_eq!(Some(&atom), storage.get_atom(id.unwrap()));
+    }
+
+    #[test]
+    fn wide_integers_and_equal_floats_share_a_hash_key() {
+        let mut storage = AtomStorage::new();
+        let number = BigInt::from(1u8) << 200usize;
+        let integer = Atom::from(NumberValue::from(number.clone()));
+        let neighbor = Atom::from(NumberValue::from(number + 1u8));
+        let float = Atom::gnd(Number::Float(2.0_f64.powi(200)));
+        let int_id = storage.insert(integer.clone()).unwrap();
+        let float_id = storage.insert(float.clone()).unwrap();
+        let neighbor_id = storage.insert(neighbor.clone()).unwrap();
+        assert_ne!(int_id, float_id);
+        assert_eq!(storage.get_equal_ids(&integer).collect::<Vec<_>>(), [int_id, float_id]);
+        assert_eq!(storage.get_equal_ids(&float).collect::<Vec<_>>(), [int_id, float_id]);
+        assert_eq!(storage.get_equal_ids(&neighbor).collect::<Vec<_>>(), [neighbor_id]);
+        assert_eq!(storage.get_id(&float), Some(float_id));
     }
 
     #[test]
