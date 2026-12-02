@@ -1129,7 +1129,7 @@ fn match_atoms_recursively(left: &Atom, right: &Atom) -> BindingsSet {
         (_, Atom::Grounded(b)) if b.as_grounded().as_match().is_some() => {
             b.as_grounded().as_match().unwrap().match_(left).collect()
         },
-        (Atom::Grounded(a), Atom::Grounded(b)) if a.eq_gnd(AsRef::as_ref(b)) => BindingsSet::single(),
+        (Atom::Grounded(a), Atom::Grounded(b)) if crate::gnd::gnd_eq(&**a, &**b) => BindingsSet::single(),
         _ => BindingsSet::empty(),
     };
     log::trace!("match_atoms_recursively: {} ~ {} => {}", left, right, res);
@@ -1239,6 +1239,9 @@ fn atoms_are_equivalent_with_bindings<'a>(left: &'a Atom, right: &'a Atom,
 
 #[cfg(test)]
 mod test {
+    use crate::gnd::bool::{Bool, ATOM_TYPE_BOOL};
+    use crate::gnd::number::{Number, ATOM_TYPE_NUMBER};
+    use crate::gnd::str::{Str, ATOM_TYPE_STRING};
     use hyperon_common::assert_eq_no_order;
     use super::*;
 
@@ -1386,6 +1389,111 @@ mod test {
             expr!((a)  b   b a),
             expr!( x ("v") x y),
             vec![bind!{x: expr!((a)), b: expr!(("v")), x: expr!(b), y: expr!(a)}]);
+    }
+
+    #[derive(PartialEq, Clone, Debug)]
+    enum ForeignPrimitive {
+        Number(i64),
+        String(&'static str),
+        Bool(bool),
+        RejectingNumber(i64),
+    }
+
+    impl Display for ForeignPrimitive {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(out, "{self:?}")
+        }
+    }
+
+    impl Grounded for ForeignPrimitive {
+        fn type_(&self) -> Atom {
+            match self {
+                Self::Number(_) | Self::RejectingNumber(_) => ATOM_TYPE_NUMBER,
+                Self::String(_) => ATOM_TYPE_STRING,
+                Self::Bool(_) => ATOM_TYPE_BOOL,
+            }
+        }
+
+        fn serialize(&self, serializer: &mut dyn serial::Serializer) -> serial::Result {
+            match self {
+                Self::Number(value) | Self::RejectingNumber(value) => serializer.serialize_i64(*value),
+                Self::String(value) => serializer.serialize_str(value),
+                Self::Bool(value) => serializer.serialize_bool(*value),
+            }
+        }
+
+        fn as_match(&self) -> Option<&dyn CustomMatch> {
+            match self {
+                Self::RejectingNumber(_) => Some(self),
+                _ => None,
+            }
+        }
+    }
+
+    impl CustomMatch for ForeignPrimitive {
+        fn match_(&self, _other: &Atom) -> MatchResultIter {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    #[test]
+    fn grounded_fallback_matches_primitives_across_representations() {
+        for (native, foreign, different) in [
+            (Atom::gnd(Number::Integer(42)), ForeignPrimitive::Number(42), ForeignPrimitive::Number(43)),
+            (Atom::gnd(Str::from_str("value")), ForeignPrimitive::String("value"), ForeignPrimitive::String("other")),
+            (Atom::gnd(Bool(true)), ForeignPrimitive::Bool(true), ForeignPrimitive::Bool(false)),
+        ] {
+            let foreign = Atom::gnd(foreign);
+            let different = Atom::gnd(different);
+            assert_eq!(native, foreign);
+            assert_match(native.clone(), foreign.clone(), vec![Bindings::new()]);
+            assert_match(foreign, native.clone(), vec![Bindings::new()]);
+            assert_match(native.clone(), different.clone(), vec![]);
+            assert_match(different, native, vec![]);
+        }
+    }
+
+    #[test]
+    fn custom_match_takes_precedence_over_grounded_equality() {
+        let rejecting = Atom::gnd(ForeignPrimitive::RejectingNumber(42));
+        let foreign = Atom::gnd(ForeignPrimitive::Number(42));
+        let native = Atom::gnd(Number::Integer(42));
+
+        // The two foreign values share a Rust wrapper and serialize equally.
+        assert_eq!(foreign, rejecting);
+        assert_eq!(native, rejecting);
+        assert_match(native.clone(), rejecting.clone(), vec![]);
+        assert_match(rejecting, native, vec![]);
+    }
+
+    #[derive(PartialEq, Clone, Debug)]
+    struct OpaquePrimitive(Atom);
+
+    impl Display for OpaquePrimitive {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("opaque primitive")
+        }
+    }
+
+    impl Grounded for OpaquePrimitive {
+        fn type_(&self) -> Atom {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn grounded_fallback_rejects_failed_serialization() {
+        for (native, typ) in [
+            (Atom::gnd(Number::Integer(42)), ATOM_TYPE_NUMBER),
+            (Atom::gnd(Str::from_str("value")), ATOM_TYPE_STRING),
+            (Atom::gnd(Bool(true)), ATOM_TYPE_BOOL),
+        ] {
+            let opaque = Atom::gnd(OpaquePrimitive(typ));
+            assert_ne!(native, opaque);
+            assert_ne!(opaque, native);
+            assert_match(native.clone(), opaque.clone(), vec![]);
+            assert_match(opaque, native, vec![]);
+        }
     }
 
     #[derive(PartialEq, Clone, Debug)]

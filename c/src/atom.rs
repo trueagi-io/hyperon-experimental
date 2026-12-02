@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use hyperon_atom::matcher::{Bindings, BindingsSet};
 use hyperon_atom::gnd::bool::Bool;
-use hyperon_atom::gnd::number::Number;
+use hyperon_atom::gnd::number::{Number, NumberValue};
 
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // Atom Interface
@@ -289,6 +289,27 @@ pub extern "C" fn atom_bool(b: bool) -> atom_t {
 #[no_mangle]
 pub extern "C" fn atom_int(n: i64) -> atom_t {
     Atom::gnd(Number::Integer(n)).into()
+}
+
+/// Creates an integer Number from signed little-endian two's-complement bytes.
+/// An empty byte array represents zero. An invalid pointer/length pair gives
+/// a null atom. The returned atom owns its value.
+/// @ingroup atom_group
+#[no_mangle]
+pub unsafe extern "C" fn atom_int_from_bytes(bytes: *const u8, len: usize) -> atom_t {
+    bigint_from_c_bytes(bytes, len)
+        .map_or_else(atom_t::null, |value| Atom::from(NumberValue::from(value)).into())
+}
+
+/// Creates an integer Number from a signed ASCII decimal string.
+/// An invalid string gives a null atom. The returned atom owns its value.
+/// @ingroup atom_group
+#[no_mangle]
+pub unsafe extern "C" fn atom_int_from_str(decimal: *const c_char) -> atom_t {
+    if decimal.is_null() { return atom_t::null(); }
+    std::ffi::CStr::from_ptr(decimal).to_str().ok()
+        .and_then(|text| NumberValue::from_int_str(text).ok())
+        .map_or_else(atom_t::null, |value| Atom::from(value).into())
 }
 
 /// @ingroup atom_group
@@ -1075,8 +1096,20 @@ pub extern "C" fn atom_match_atom(a: *const atom_ref_t, b: *const atom_ref_t) ->
 ///
 #[no_mangle]
 pub extern "C" fn atom_gnd_serialize(atom: *const atom_ref_t, api: *const serializer_api_t, context: *mut c_void) -> serial_result_t {
+    atom_gnd_serialize_with_bigint(atom, api, context, None)
+}
+
+/// Serializes a grounded atom with the standard callbacks and an optional
+/// callback for arbitrarily large integers. The callback receives signed
+/// little-endian two's-complement bytes borrowed for the call.
+/// @ingroup serializer_group
+#[no_mangle]
+pub extern "C" fn atom_gnd_serialize_with_bigint(
+    atom: *const atom_ref_t, api: *const serializer_api_t, context: *mut c_void,
+    bigint: Option<extern "C" fn(context: *mut c_void, bytes: *const u8, len: usize) -> serial_result_t>,
+) -> serial_result_t {
     let atom = unsafe { (*atom).borrow() };
-    let mut serializer = RustToCSerializer::new(api, context);
+    let mut serializer = RustToCSerializer::new(api, context).with_bigint(bigint);
     match atom {
         Atom::Grounded(gnd) => gnd.serialize(&mut serializer).into(),
         _ => serial_result_t::NOT_SUPPORTED,
