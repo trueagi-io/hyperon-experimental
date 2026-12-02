@@ -184,18 +184,7 @@ impl CustomExecute for MaxAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("max-atom expects one argument: expression");
         let expr = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?;
-        let children = expr.children();
-        if children.is_empty() {
-            Err(ExecError::from("Empty expression"))
-        } else {
-            children.into_iter().fold(Ok(f64::NEG_INFINITY), |res, x| {
-                match (res, Number::from_atom(x)) {
-                    (res @ Err(_), _) => res,
-                    (_, None) => Err(ExecError::from(format!("Only numbers are allowed in expression: {}", expr))),
-                    (Ok(max), Some(x)) => Ok(f64::max(max, x.into())),
-                }
-            })
-        }.map(|max| vec![Atom::gnd(Number::Float(max))])
+        numeric_extreme(expr, std::cmp::Ordering::Greater, f64::max, f64::NEG_INFINITY)
     }
 }
 
@@ -218,19 +207,33 @@ impl CustomExecute for MinAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("min-atom expects one argument: expression");
         let expr = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?;
-        let children = expr.children();
-        if children.is_empty() {
-            Err(ExecError::from("Empty expression"))
-        } else {
-            children.into_iter().fold(Ok(f64::INFINITY), |res, x| {
-                match (res, Number::from_atom(x)) {
-                    (res @ Err(_), _) => res,
-                    (_, None) => Err(ExecError::from(format!("Only numbers are allowed in expression: {}", expr))),
-                    (Ok(min), Some(x)) => Ok(f64::min(min, x.into())),
-                }
-            })
-        }.map(|min| vec![Atom::gnd(Number::Float(min))])
+        numeric_extreme(expr, std::cmp::Ordering::Less, f64::min, f64::INFINITY)
     }
+}
+
+fn numeric_extreme(expr: &ExpressionAtom, order: std::cmp::Ordering,
+                    float_op: fn(f64, f64) -> f64, identity: f64)
+                    -> Result<Vec<Atom>, ExecError> {
+    let mut numbers = expr.children().iter().map(|atom| {
+        NumberValue::from_atom(atom).ok_or_else(||
+            ExecError::from(format!("Only numbers are allowed in expression: {expr}")))
+    });
+    let mut best = numbers.next().ok_or("Empty expression")??;
+    if matches!(best, NumberValue::Small(Number::Float(n)) if n.is_nan()) {
+        best = NumberValue::Small(Number::Float(identity));
+    }
+    let mut wide = matches!(best, NumberValue::BigInt(_));
+    for next in numbers {
+        let next = next?;
+        wide |= matches!(next, NumberValue::BigInt(_));
+        if best.is_float() || next.is_float() {
+            best = NumberValue::Small(Number::Float(float_op(best.into(), next.into())));
+        } else if next.partial_cmp(&best) == Some(order) {
+            best = next;
+        }
+    }
+    let result = if wide { Atom::from(best) } else { Atom::gnd(Number::Float(best.into())) };
+    Ok(vec![result])
 }
 
 #[derive(Clone, Debug)]
@@ -276,8 +279,9 @@ impl CustomExecute for IndexAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("index-atom expects two arguments: expression and atom");
         let children = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?.children();
-        let index = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
-        match children.get(Into::<i64>::into(index) as usize) {
+        let index = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
+        let index = index.to_i64().and_then(|n| usize::try_from(n).ok());
+        match index.and_then(|n| children.get(n)) {
             Some(atom) => Ok(vec![atom.clone()]),
             None => Err(ExecError::from("Index is out of bounds")),
         }
