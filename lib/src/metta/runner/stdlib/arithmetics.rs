@@ -145,7 +145,7 @@ impl Grounded for DivOp {
 
 impl CustomExecute for DivOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
-        let arg_error = || ExecError::from("Divide expects two numbers: dividend and divisor");
+        let arg_error = || ExecError::IncorrectArgument;
         let dividend = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         let divisor = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
 
@@ -219,6 +219,12 @@ mod tests {
     fn div_errors() {
         assert_eq!(run_program(&format!("!(assertEqual (/ 5 0) (Error (/ 5 0) DivisionByZero))")), Ok(vec![vec![UNIT_ATOM]]));
         assert_eq!(run_program(&format!("!(assertEqual (let $div (/ 5.0 0.0) (isinf-math $div)) True)")), Ok(vec![vec![UNIT_ATOM]]));
+        let invalid_operands = r#"
+            !(assertEqualToResult (/ a 1) ((/ a 1)))
+            !(assertEqualToResult (/ 1 (car-atom ("s"))) ((/ 1 "s")))
+        "#;
+        assert_eq!(run_program(invalid_operands),
+            Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM]]));
     }
 
     #[test]
