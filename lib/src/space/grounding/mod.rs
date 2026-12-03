@@ -185,6 +185,9 @@ impl Space for GroundingSpace {
     fn query(&self, query: &Atom) -> BindingsSet {
         GroundingSpace::query(self, query)
     }
+    fn may_match_prefix(&self, prefix: &[hyperon_space::index::PrefixKey<'_>]) -> bool {
+        self.index.may_match_prefix(prefix)
+    }
     fn atom_count(&self) -> Option<usize> {
         Some(self.index.iter().count())
     }

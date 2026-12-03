@@ -649,6 +649,11 @@ impl Bindings {
         BindingsIter { bindings: self, delegate: self.binding_by_var.iter() }
     }
 
+    /// Returns whether the current bindings mention this variable.
+    pub fn contains_var(&self, var: &VariableAtom) -> bool {
+        self.binding_by_var.contains_key(var)
+    }
+
     /// An iterator visiting all variables in arbitrary order.
     pub fn vars(&self) -> impl Iterator<Item=&VariableAtom> {
         self.binding_by_var.keys()

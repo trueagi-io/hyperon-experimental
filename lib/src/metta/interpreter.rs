@@ -325,7 +325,7 @@ fn discard_frames(mut prev: Option<Rc<RefCell<Stack>>>) {
     }
 }
 
-fn is_embedded_op(atom: &Atom) -> bool {
+pub(super) fn is_embedded_op(atom: &Atom) -> bool {
     let expr = atom_as_slice(&atom);
     match expr {
         Some([op, ..]) => *op == EVAL_SYMBOL
@@ -1135,11 +1135,12 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
     }))
 }
 
+fn wildcard_type(typ: &Atom) -> bool {
+    *typ == ATOM_TYPE_UNDEFINED || *typ == ATOM_TYPE_ATOM
+}
+
 fn match_types(space: &DynSpace, type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
-    if *type1 == ATOM_TYPE_UNDEFINED
-        || *type2 == ATOM_TYPE_UNDEFINED
-        || *type1 == ATOM_TYPE_ATOM
-        || *type2 == ATOM_TYPE_ATOM {
+    if wildcard_type(type1) || wildcard_type(type2) {
         Ok(once(bindings))
     } else {
         match match_types_with_conversion(space, type1, type2, &bindings, match_atoms) {
@@ -1346,8 +1347,8 @@ fn check_if_function_type_is_applicable<'a>(expr: &'a Atom, op_type: &'a Atom, e
     actual_args.next();
     let mut arg_types = arg_types.iter();
     assert_eq!(arg_types.next().unwrap(), &ARROW_SYMBOL);
-    check_if_function_type_is_applicable_(expr, op_type,
-        actual_args, arg_types, expected_type, space, bindings)
+    check_if_function_type_is_applicable_(expr, op_type, actual_args, arg_types,
+        expected_type, space, bindings, Vec::new())
 }
 
 fn is_meta_type(atom: &Atom) -> bool {
@@ -1370,9 +1371,20 @@ fn match_meta_types(actual: &Atom, expected: &Atom) -> bool {
     }
 }
 
+/// Whether the call applies with each typing of its arguments. An equality
+/// a later argument may decide waits for it (see [match_with_pending]), so
+/// whether a call is well typed does not depend on where each argument
+/// stands; a failure names the argument's place in the call.
 fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
         mut actual_args: std::slice::Iter<'a, Atom>, mut arg_types: std::slice::Iter<'a, Atom>,
-        expected_type: &'a Atom, space: &'a DynSpace, bindings: Bindings) -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + 'a> {
+        expected_type: &'a Atom, space: &'a DynSpace, bindings: Bindings, pending: Vec<Pending>) -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + 'a> {
+    let direct = move |actual: &Atom, formal: &Atom, bindings: &Bindings| {
+        if wildcard_type(formal) || wildcard_type(actual) {
+            Some(once(bindings.clone()))
+        } else {
+            match_types_with_conversion(space, formal, actual, bindings, match_atoms)
+        }
+    };
     match actual_args.next() {
         None => {
             let ret_type = arg_types.next().unwrap();
@@ -1385,15 +1397,29 @@ fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
             // in metta_impl() Rust function which compares it with passed expression
             // meta-type. Thus if expected_type is meta-type it is always first compared to the
             // expression's meta-type and type check finishes.
-            match match_types(space, ret_type, expected_type, bindings) {
-                Ok(matches) => Box::new(matches.map(move |bindings| (Ok((op_type.clone(), ret_type.clone())), bindings))),
-                Err(nomatch) => Box::new(nomatch.map(move |bindings| (Err(Atom::expr([ERROR_SYMBOL, expr.clone(), Atom::expr([BAD_TYPE_SYMBOL, expected_type.clone(), ret_type.clone()])])), bindings))),
+            let match_result = move |bindings| -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + 'a> {
+                match match_types(space, ret_type, expected_type, bindings) {
+                    Ok(matches) => Box::new(matches.map(move |bindings| (Ok((op_type.clone(), ret_type.clone())), bindings))),
+                    Err(nomatch) => Box::new(nomatch.map(move |bindings| (Err(Atom::expr([ERROR_SYMBOL, expr.clone(), Atom::expr([BAD_TYPE_SYMBOL, expected_type.clone(), ret_type.clone()])])), bindings))),
+                }
+            };
+            if pending.is_empty() {
+                return match_result(bindings);
             }
+            Box::new(solve_pending(space, pending, bindings, &direct).into_iter().flat_map(move |solved| -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + 'a> {
+                match solved {
+                    Ok(bindings) => match_result(bindings),
+                    Err((open, _)) => {
+                        let error = Atom::expr([ERROR_SYMBOL, expr.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(open.position as i64)), open.parameter, open.argument])]);
+                        once((Err(error), open.at))
+                    },
+                }
+            }))
         },
         Some(actual_arg) => {
             let formal_arg_type = arg_types.next().unwrap();
             if is_meta_type(formal_arg_type) && match_meta_types(&get_meta_type(actual_arg), formal_arg_type) {
-                check_if_function_type_is_applicable_(expr, op_type, actual_args, arg_types, expected_type, space, bindings)
+                check_if_function_type_is_applicable_(expr, op_type, actual_args, arg_types, expected_type, space, bindings, pending)
             } else {
                 let actual_arg_types = get_atom_types(space, actual_arg)
                     .into_iter()
@@ -1401,19 +1427,22 @@ fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
                 let iter = actual_arg_types.flat_map(move |actual_arg_type| -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + '_> {
                     match actual_arg_type.into_atom_or_error() {
                         Ok(actual_arg_type) => {
-                            match match_types(space, formal_arg_type, &actual_arg_type, bindings.clone()) {
-                                Ok(matches) => {
-                                    let actual_args = actual_args.clone();
-                                    let arg_types = arg_types.clone();
-                                    Box::new(matches.flat_map(move |bindings| check_if_function_type_is_applicable_(expr, op_type, actual_args.clone(), arg_types.clone(), expected_type, space, bindings)))
-                                },
-                                Err(nomatch) => {
-                                    let arg_id = TryInto::<&ExpressionAtom>::try_into(expr).unwrap().children().len() - arg_types.len();
-                                    Box::new(nomatch.map(move |bindings| {
-                                        let formal_arg_type = apply_bindings_to_atom_move(formal_arg_type.clone(), &bindings);
-                                        (Err(Atom::expr([ERROR_SYMBOL, expr.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(arg_id as i64)), formal_arg_type, actual_arg_type.clone()])])), bindings)
-                                    }))
-                                },
+                            let arg_id = TryInto::<&ExpressionAtom>::try_into(expr).unwrap().children().len() - arg_types.len();
+                            let remaining = &arg_types.as_slice()[..actual_args.len()];
+                            let mut ways = match_with_pending(space, &actual_arg_type, formal_arg_type, &bindings,
+                                arg_id, remaining, &pending, &direct).peekable();
+                            if ways.peek().is_none() {
+                                let formal_arg_type = apply_bindings_to_atom_move(formal_arg_type.clone(), &bindings);
+                                once((Err(Atom::expr([ERROR_SYMBOL, expr.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(arg_id as i64)), formal_arg_type, actual_arg_type.clone()])])), bindings.clone()))
+                            } else {
+                                let actual_args = actual_args.clone();
+                                let arg_types = arg_types.clone();
+                                let pending = pending.clone();
+                                Box::new(ways.flat_map(move |(bindings, more)| {
+                                    let mut next = pending.clone();
+                                    next.extend(more);
+                                    check_if_function_type_is_applicable_(expr, op_type, actual_args.clone(), arg_types.clone(), expected_type, space, bindings, next)
+                                }))
                             }
                         },
                         Err(error) => once((Err(error), bindings.clone())),
