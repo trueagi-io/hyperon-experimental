@@ -235,6 +235,10 @@ Two special functions are not specified: `match_atoms` and `merge_bindings`.
 They will be specified in the following sections. For now one can rely on
 intuitive understanding how two-side unification and bindings merging works.
 
+Types are equal up to evaluation: two types which do not match as written
+are evaluated in the space, and they match if their results do. So
+`(VecN $t (+ 1 1))` matches `(VecN $t 2)` (see [reduce_type](#reduce-type-reduce_type)).
+
 ### Evaluation
 
 #### Evaluate atom (metta)
@@ -287,7 +291,7 @@ Output:
 $types = <list of the types of the $atom from the $space>
 $no_match = []
 for $t in $types:
-    $matches = match_types($t, $type, $bindings):
+    $matches = match_types($t, $type, $space, $bindings):
     if $matches == []:
         $no_match += [$t]
     else:
@@ -301,6 +305,7 @@ return [((Error $atom (BadType $type $t)), $bindings) for $t in $no_match]
 Input:
 - $type1 - first type
 - $type2 - second type
+- $space - context atomspace
 - $bindings - current variable bindings
 
 Output:
@@ -310,7 +315,49 @@ if $type1 == %Undefined% or $type1 == Atom
     or $type2 == %Undefined% or $type2 == Atom:
         return [$bindings]
 
-return match_atoms($type1, $type2)
+$matches = [ $b for $m in match_atoms($type1, $type2) for $b in merge_bindings($m, $bindings) ]
+if $matches != []:
+    return $matches
+
+# types are equal up to evaluation
+$reduced1 = reduce_type($type1, $space, $bindings)
+$reduced2 = reduce_type($type2, $space, $bindings)
+return [ $b for $m in match_atoms($reduced1, $reduced2) for $b in merge_bindings($m, $bindings) ]
+```
+
+#### Reduce type (reduce_type)
+
+A type which does not match as written is evaluated in the space part by part.
+A part with variables is left as written, because its value depends on what the
+variables become: with `(= (F $x) (if (== $x True) Nat Bool))`, `(F $b)` is not
+`Bool`, since `(F True)` is `Nat`. Each largest part without variables is
+evaluated as a whole. Only a deterministic evaluation counts. It runs the
+space's equations and the pure grounded operations of the standard library
+(arithmetic and comparison). A part whose evaluation calls another grounded
+operation, has several answers or only errors, or does not finish within a
+bound the implementation chooses, is left as written, and its own parts are
+reduced in the same way.
+
+```
+Input:
+- $type - type to reduce
+- $space - context atomspace
+- $bindings - current variable bindings
+
+Output:
+- Atom
+
+$type = <$type with the values of $bindings applied>
+return reduce_parts($type, $space)
+
+reduce_parts($atom, $space):
+if not(<$atom is a non-empty expression>):
+    return $atom
+if <$atom has no variables>:
+    $answers = <evaluate $atom in $space as described above>
+    if len($answers) == 1 and $answers[0] != Empty and not($answers[0] ~ (Error ...)):
+        return $answers[0]
+return <$atom with each child $c replaced by reduce_parts($c, $space)>
 ```
 
 #### Interpret expression (interpret_expression)
@@ -413,7 +460,7 @@ for $idx in range(1, len($atom)):
 
 $next = []
 for $r in $results:
-    $matched = match_types($expected_type, $func_type.last, $r)
+    $matched = match_types($expected_type, $func_type.last, $space, $r)
     if matched == []:
         $errors += [(Error $atom (BadType $expected_type $func_type.last))]
     else:
@@ -441,7 +488,7 @@ Output:
 $actual_types = <list of the types of the $argument from the $space>
 $result = []
 for $t in $actual_types:
-    $matched = match_types($expected_type, $t, $bindings)
+    $matched = match_types($expected_type, $t, $space, $bindings)
     if $matches == []:
         $result += [Err($t)]
     else:

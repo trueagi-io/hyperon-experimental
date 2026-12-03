@@ -364,6 +364,7 @@ pub(super) fn register_context_dependent_tokens(tref: &mut Tokenizer, space: &Dy
 
 #[cfg(test)]
 mod tests {
+    use hyperon_atom::gnd::str::Str;
     use super::*;
     use crate::metta::runner::run_program;
     use hyperon_atom::matcher::atoms_are_equivalent;
@@ -488,6 +489,129 @@ mod tests {
         assert_eq!(run_program("!(let $x (input $y) (output $x))"), Ok(vec![vec![expr!("output" ("input" y))]]));
         assert_eq!(run_program("!(let (quote ($sv $st)) (sealed () (quote ($x (output $x))))
                (let $sv (input $x) $st))"), Ok(vec![vec![expr!("output" ("input" x))]]));
+    }
+
+    #[test]
+    fn indexed_vector_answers_keep_their_type() {
+        let program = r#"
+            (: VecN (-> $t Number Type))
+            (: NilN (VecN $t 0))
+            (: ConsN (-> $t (VecN $t $n) (VecN $t (+ $n 1))))
+            (: dropN (-> (VecN $t $n) (VecN $t (- $n 1))))
+            (= (dropN (ConsN $x $xs)) $xs)
+            !(dropN (ConsN "1" NilN))
+            !(dropN (ConsN "2" (ConsN "1" NilN)))
+        "#;
+        assert_eq!(run_program(program), Ok(vec![
+            vec![sym!("NilN")],
+            vec![expr!("ConsN" {Str::from_str("1")} "NilN")],
+        ]));
+    }
+
+    #[test]
+    fn type_conversion_leaves_parts_with_variables() {
+        // `(F $b)` has no value before `$b` is known. Evaluating it with `$b`
+        // replaced by a symbol would compare that symbol with `True` and
+        // choose `Bool`, though `(F True)` is `Nat`.
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (: zero Nat)
+            (: tagT (Tag True))
+            (= (F $x) (if (== $x True) Nat Bool))
+            (= (G True) Nat)
+            (= (G $x) Bool)
+            (: f-first (-> (F $b) (Tag $b) Symbol))
+            (: f-last (-> (Tag $b) (F $b) Symbol))
+            (: g-first (-> (G $b) (Tag $b) Symbol))
+            !(collapse (get-type (f-first False tagT)))
+            !(collapse (get-type (f-last tagT False)))
+            !(collapse (get-type (f-last tagT zero)))
+            !(collapse (get-type (g-first False tagT)))
+        ";
+        let accepted = Atom::expr([sym!("Symbol")]);
+        assert_eq!(run_program(program), Ok(vec![
+            vec![UNIT_ATOM], vec![UNIT_ATOM], vec![accepted], vec![UNIT_ATOM],
+        ]));
+    }
+
+    #[test]
+    fn computed_types_of_issue_183_are_equal() {
+        // The rule's result type evaluates to the type declared for the proof.
+        let program = "
+            (: TruthValue Type)
+            (: PrCnt (-> Number Number TruthValue))
+            (: ≞ (-> $ev $tv Type))
+            (= (ded_formula ($pqtv $qrtv)) (PrCnt 1 0))
+            (: ImplicationDeduction
+                (-> (≞ (→ $p $q) $pqtv)
+                    (≞ (→ $q $r) $qrtv)
+                    (≞ (→ $p $r) (ded_formula ($pqtv $qrtv)))))
+            (: Predicate Type)
+            (: → (-> Predicate Predicate Type))
+            (: P Predicate)
+            (: R Predicate)
+            (: Q Predicate)
+            (: pq (≞ (→ P Q) (PrCnt 1 0.5)))
+            (: qr (≞ (→ Q R) (PrCnt 1 0.5)))
+            (: pr_prf (-> (≞ (→ P R) (PrCnt 1 0))))
+            !(get-type (= (pr_prf) (ImplicationDeduction pq qr)))
+            !(get-type (= (pr_prf) qr))
+        ";
+        let results = run_program(program).unwrap();
+        assert!(!results[0].is_empty() && !results[0].iter().any(atom_is_error), "{:?}", results[0]);
+        assert!(results[1].is_empty() || results[1].iter().all(atom_is_error), "{:?}", results[1]);
+    }
+
+    #[test]
+    fn type_conversion_does_not_run_grounded_effects() {
+        let program = "
+            (: zero Nat)
+            (= (Effect) (let $_ (add-atom &self touched) Nat))
+            (: effectful (-> (Effect) Symbol))
+            !(collapse (get-type (effectful zero)))
+            !(collapse (match &self touched unexpected))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM]]));
+    }
+
+    #[test]
+    fn conversion_discards_abandoned_deep_frames() {
+        for terminal in [
+            "(chain (eval (add-atom &self touched)) $_ (return Nat))",
+            "(superpose-bind ())",
+        ] {
+            let program = format!("
+                (: zero Nat)
+                (= (Deep $n)
+                    (function
+                        (unify $n 0
+                            {terminal}
+                            (chain (eval (- $n 1)) $m
+                                (chain (eval (Deep $m)) $answer (return $answer))))))
+                (: take (-> (Deep 11000) Symbol))
+                !(collapse (get-type (take zero)))
+                !(collapse (match &self touched unexpected))
+            ");
+            assert_eq!(run_program(&program), Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM]]));
+        }
+    }
+
+    #[test]
+    fn conversion_discards_answers_if_an_alternative_is_blocked() {
+        let program = "
+            (: zero Nat)
+            (= (Left) Nat)
+            (= (Left) (let $_ (add-atom &self touched) Nat))
+            (= (Right) (let $_ (add-atom &self touched) Nat))
+            (= (Right) Nat)
+            (: take-left (-> (Left) Symbol))
+            (: take-right (-> (Right) Symbol))
+            !(collapse (get-type (take-left zero)))
+            !(collapse (get-type (take-right zero)))
+            !(collapse (match &self touched unexpected))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM], vec![UNIT_ATOM]]));
     }
 
     #[test]
