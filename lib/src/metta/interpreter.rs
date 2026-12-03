@@ -731,10 +731,14 @@ fn function_ret(stack: Rc<RefCell<Stack>>, atom: Atom, bindings: Bindings) -> Op
                 Some((atom_to_stack(atom, Some(stack)), bindings))
             } else {
                 let prev = stack.borrow().prev.clone();
-                let err = if let Some(ref prev) = prev {
-                    error_atom(prev.borrow().atom.clone(), NO_RETURN_SYMBOL)
-                } else {
-                    error_atom(atom, NO_RETURN_SYMBOL)
+                // The error names the call whose body fell through. The frame
+                // of an instruction waiting for the result, such as a chain,
+                // is not a call: its atom holds the instruction's own
+                // variable, which would be bound to an error containing it.
+                let err = match prev {
+                    Some(ref prev) if !is_embedded_op(&prev.borrow().atom) =>
+                        error_atom(prev.borrow().atom.clone(), NO_RETURN_SYMBOL),
+                    _ => error_atom(atom, NO_RETURN_SYMBOL),
                 };
                 let stack = Stack::finished(prev, err);
                 Some((stack, bindings))
@@ -1817,6 +1821,23 @@ mod tests {
             (= (foo) (function (SomeValue)))
         "), &metta_atom("(eval (foo))"));
         assert_eq!(result, vec![metta_atom("(Error (foo) NoReturn)")]);
+
+        let result = call_interpret(space(""), &metta_atom("(chain (function (SomeValue)) $x $x)"));
+        assert_eq!(result, vec![metta_atom("(Error (SomeValue) NoReturn)")]);
+    }
+
+    #[test]
+    fn metta_function_without_a_call_reports_no_return() {
+        // An error answer ends a program, so each case runs on its own.
+        let run = |program: &str| crate::metta::runner::run_program(program);
+        assert_eq!(run("!(function (unify A B (return yes) fall-through))"),
+            Ok(vec![vec![metta_atom("(Error fall-through NoReturn)")]]));
+        assert_eq!(run("!(function (unify A A (return yes) fall-through))"),
+            Ok(vec![vec![metta_atom("yes")]]));
+        assert_eq!(run("
+            (= (named) (function (unify A B (return yes) fall-through)))
+            !(named)
+        "), Ok(vec![vec![metta_atom("(Error (named) NoReturn)")]]));
     }
 
     #[test]
