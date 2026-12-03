@@ -341,6 +341,10 @@ for $f in <items from $actual_types which are valid function types>:
             if $ret_type == Expression:
                 # it is to prevent Expression working like Atom return type
                 $ret_type = %Undefined%
+            elif $ret_type == %Undefined%:
+                # The declaration says nothing about the result, so the type
+                # expected of the call applies to it
+                $ret_type = $type
             $result = []
             for $b in $succs:
                 for ($a, $b) in interpret_function($atom, $f, $type, $space, $b):

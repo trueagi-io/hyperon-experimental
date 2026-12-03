@@ -491,6 +491,40 @@ mod tests {
     }
 
     #[test]
+    fn undefined_result_keeps_the_expected_type() {
+        // %Undefined% says nothing about a result, so a value computed by let
+        // or car-atom is checked as one computed by an undeclared function.
+        let program = r#"
+            (= (get-s) "s")
+            !(collapse (+ 1 (get-s)))
+            !(collapse (+ 1 (let $v (get-s) $v)))
+            !(collapse (+ 1 (car-atom ("s"))))
+            !(collapse (/ 1 (car-atom ("s"))))
+        "#;
+        let results = run_program(program).unwrap();
+        assert_eq!(results.len(), 4);
+        for result in &results {
+            let Atom::Expression(answers) = &result[0] else { panic!("a collapsed tuple") };
+            assert_eq!(answers.children().len(), 1);
+            assert!(atom_is_error(&answers.children()[0]), "{}", answers);
+        }
+        // A symbol of unknown type still reaches the operation, which decides
+        // what a symbolic operand means.
+        assert_eq!(run_program("!(/ (let $v a $v) 1)"), run_program("!(/ a 1)"));
+    }
+
+    #[test]
+    fn declared_expression_result_still_evaluates_its_body() {
+        let program = "
+            (: as-expression (-> Expression))
+            (= (as-expression) (calculate-expression))
+            (= (calculate-expression) (completed))
+            !(metta (as-expression) $type &self)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![Atom::expr([sym!("completed")])]]));
+    }
+
+    #[test]
     fn let_op_variables_visibility_pr262() {
         let program = "
             ;; Knowledge

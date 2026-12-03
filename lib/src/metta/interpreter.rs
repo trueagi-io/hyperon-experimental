@@ -1150,6 +1150,10 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                             // as is.
                             if ret_type == ATOM_TYPE_EXPRESSION {
                                 ret_type = ATOM_TYPE_UNDEFINED;
+                            } else if ret_type == ATOM_TYPE_UNDEFINED {
+                                // %Undefined% says nothing about the result,
+                                // so the caller's expected type still applies.
+                                ret_type = expr_typ.clone();
                             }
                             let reduced = Atom::Variable(VariableAtom::new("reduced").make_unique());
                             let result = Atom::Variable(VariableAtom::new("result").make_unique());
