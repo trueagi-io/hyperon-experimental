@@ -221,6 +221,49 @@ impl Bindings {
         self.binding_by_var.is_empty()
     }
 
+    /// Returns the value of the variable without replacing the variables
+    /// inside it by their values. A variable whose value is another variable
+    /// has that variable's value, or is that variable if it has none.
+    /// Variables which are equal share one value. Returns `None` if the
+    /// variable doesn't have a value assigned, or if the variables assigned
+    /// one to another make a loop.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hyperon_atom::*;
+    /// use hyperon_atom::matcher::Bindings;
+    ///
+    /// let bindings = bind!{ a: expr!(("foo" b)), b: expr!("bar"), c: expr!(a) };
+    /// let chain = Bindings::new()
+    ///     .add_var_binding(VariableAtom::new("x"), expr!(y)).unwrap()
+    ///     .add_var_binding(VariableAtom::new("y"), expr!(z)).unwrap();
+    /// let ground = chain.clone().add_var_binding(VariableAtom::new("z"), expr!("baz")).unwrap();
+    /// let cycle = Bindings::new()
+    ///     .add_var_binding(VariableAtom::new("x"), expr!(y)).unwrap()
+    ///     .add_var_binding(VariableAtom::new("y"), expr!(x)).unwrap();
+    ///
+    /// assert_eq!(bindings.value(&VariableAtom::new("a")), Some(&expr!(("foo" b))));
+    /// assert_eq!(bindings.value(&VariableAtom::new("c")), Some(&expr!(("foo" b))));
+    /// assert_eq!(bindings.value(&VariableAtom::new("d")), None);
+    /// assert_eq!(chain.value(&VariableAtom::new("x")), Some(&expr!(z)));
+    /// assert_eq!(ground.value(&VariableAtom::new("x")), Some(&expr!("baz")));
+    /// assert_eq!(cycle.value(&VariableAtom::new("x")), None);
+    /// ```
+    pub fn value(&self, var: &VariableAtom) -> Option<&Atom> {
+        let mut value = self.get_binding(var)?.atom.as_ref()?;
+        for _ in 0..self.binding_by_var.len() {
+            match value {
+                Atom::Variable(next) => match self.get_binding(next).and_then(|binding| binding.atom.as_ref()) {
+                    Some(next_value) => value = next_value,
+                    None => return Some(value),
+                },
+                _ => return Some(value),
+            }
+        }
+        None
+    }
+
     /// Returns value of the variable with all sub-variables resolved using the
     /// same binding. Returns `None` if variable doesn't have a value assigned
     /// or cannot be resolved because of the variable loop.
