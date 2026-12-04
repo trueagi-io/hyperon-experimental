@@ -275,7 +275,7 @@ impl GetTypeOp {
 
 impl Grounded for GetTypeOp {
     fn type_(&self) -> Atom {
-        Atom::expr([ARROW_SYMBOL, ATOM_TYPE_ATOM, ATOM_TYPE_UNDEFINED])
+        Atom::expr([ARROW_SYMBOL, ATOM_TYPE_ATOM, ATOM_TYPE_ATOM])
     }
 
     fn as_execute(&self) -> Option<&dyn CustomExecute> {
@@ -298,7 +298,8 @@ impl CustomExecute for GetTypeOp {
         } else if types.iter().all(AtomType::is_error) {
             Ok(vec![EMPTY_SYMBOL])
         } else {
-            Ok(types.into_iter().filter(AtomType::is_valid).map(AtomType::into_atom).collect())
+            Ok(types.into_iter().filter(AtomType::is_valid)
+                .map(|typ| crate::metta::types::type_normal_form(space, typ.as_atom())).collect())
         }
     }
 }

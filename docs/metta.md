@@ -105,6 +105,15 @@ For example the type of the `if` function:
 (-> Bool Atom Atom $t)
 ```
 
+An argument type may name its argument. In a dependent position
+`(: $x arg_type)`, the variable `$x` stands for the argument itself in the
+argument types after it and in `ret_type`, which makes the type a dependent
+function type:
+```
+(: replicate (-> (: $n Nat) $t (Vec $t $n)))
+```
+See [Typing](#typing) for how these types are checked.
+
 #### Elementary types
 
 There are the number of symbols which are used as the basic types:
@@ -196,6 +205,108 @@ Minimal MeTTa instructions:
 
 (*) `call-native` instruction cannot be called from a MeTTa program, but it can
 be returned by a grounded function for the further evaluation.
+
+## Typing
+
+`get-type`, automatic type checking (`(pragma! type-check auto)`) and the
+interpreter's argument and result checks share one typing relation: in the
+context of a space, an atom has zero or more types.
+
+1. **Declared types.** A symbol has the types of its rows `(: symbol type)`,
+   and their super-types, given by rows `(:< type super-type)`. A grounded atom
+   has the type its value reports. An expression has the type of a row
+   `(: subject type)` when the expression is an instance of `subject`. The
+   row's variables may be chosen to match the expression; the expression's own
+   variables may not be chosen to match the row.
+2. **Variables.** Each variable of an atom has one type wherever it occurs: an
+   unknown type which each use of the variable refines. A variable alone has
+   the type `%Undefined%`. While the interpreter checks the atoms it passes and
+   returns, a variable still free in them stands for an unknown atom, not for
+   a variable of the program: it has no type, so
+   `(if (== $x ($x $y)) yes no)` compares a variable with a term which
+   contains it. `get-type`, automatic type checking and the rules below for
+   equations and `let` type a program's variables by their uses.
+3. **Tuples.** An expression whose head has a non-function type has the tuple
+   of its parts' types: `(a b)` has the type `(A B)` when `(: a A)` and
+   `(: b B)`. A variable shared by its parts must have types that agree up to
+   conversion. With `(: needA (-> A B))`, `((needA $x) $x)` has type `(B A)`.
+   Conflicting constraints give a type error if there is no other typing. A
+   variable head may be bound to a function, so `($f $x)` is also the
+   application of `$f`, whose type is then an arrow from the arguments' types
+   to an unknown result; the type `$f`'s other uses give it decides between
+   the readings. A pattern is matched rather than evaluated, so it has only
+   the tuple reading.
+4. **Applications.** `(f a1 ... aN)` with `(: f (-> T1 ... TN R))` has the type
+   `R` when each `ai` has the type `Ti` and shared variable types agree by
+   conversion. This does not depend on the order of the arguments: a comparison
+   that needs a variable another argument supplies waits until every argument
+   has been compared, and when several typings fit, the call has all of them.
+   A head whose type converts to such an arrow applies the same
+   way: with `(= (Endo $t) (-> $t $t))`, `(: succ (Endo Nat))` makes
+   `(succ Z)` a `Nat`. Types are matched by unification, so
+   the variables of `f`'s type are instantiated anew for each application. A
+   dependent position `(: $x Ti)` binds `$x` to `ai` in the positions after it
+   and in `R`. A domain can use earlier binders. A reference to its own binder
+   or a later binder is out of scope. The argument as written is the index.
+   A meta-typed parameter takes its argument unevaluated, as data, and checks
+   only its kind: the argument's own typing constrains nothing, and a variable
+   argument, whose kind is known only once it is bound, keeps the type its
+   other uses give it.
+   So `(Refl 42)` has the type `(Equal 42 42)` when
+   `(: Refl (-> (: $x $a) (Equal $x $x)))`, where `(-> $a (Equal $a $a))`
+   would give `(Equal Number Number)`.
+5. **Conversion.** Types are equal up to evaluation. Types which do not match
+   as written are evaluated in the space, and they match if their results do.
+   Only a deterministic evaluation counts, and a type's variables are held:
+   each stands for one unknown atom, and no step may decide anything about it.
+   Conversion uses a bounded evaluation of the space's equations and trusted
+   pure operations, including `==`. Other grounded calls leave the type
+   unchanged. `get-type` uses the same normalization to display its result
+   and returns the type as data. So `(Vec $t (+ 1 1))` matches `(Vec $t 2)`,
+   and `(plus (S $n) Z)` matches `(S (plus $n Z))`, but `(F $b)` never matches
+   `Bool`, since its value depends on `$b`.
+6. **Equations.** `(= pattern body)` has the result type of `=`'s type when the
+   body has the pattern's type. The pattern's variables and the free variables
+   of its types are held fixed, and arrow binders keep their scope. The body
+   is checked for every applicable type of the pattern. Shared variables'
+   types agree up to conversion. A meta-typed result is satisfied by a body of
+   that kind, as a meta-typed parameter by its argument: with
+   `(: pair (-> Expression))`, `(= (pair) (1 2))` is typed. An equation whose
+   pattern is typed only as data, a tuple such as `((mkM $val) $func)` or a
+   declared expression, says how data rewrites: when the pattern has
+   variables, it is not checked.
+   - With `(: Cons (-> $t (Vec $t $n) (Vec $t (S $n))))` and
+     `(: drop (-> (Vec $t (S $n)) (Vec $t $n)))`, the equation
+     `(= (drop (Cons $h $tl)) $tl)` is typed: `Cons` gives `$tl` the type
+     `(Vec $t $n)`.
+   - With `(: bad (-> A B))`, `(= (bad $x) $x)` is not typed: the pattern
+     gives `$x` the type `A` and the body needs `B`.
+   - With `(: notid (-> $t $t))`, `(= (notid $x) 5)` is not typed: the body
+     must work for every `$t`.
+7. **Let.** `(let pattern value body)` is typed as the application of a
+   function `(-> (: $x A) T)` to `value`: the pattern has the value's type
+   `A`, and the let has the body's type `T`. Shared variables' types agree up
+   to conversion.
+   - A variable pattern stands for the value in `T`, as a dependent position
+     does: `(let $x 42 (Refl $x))` has the type `(Equal 42 42)`.
+   - The variables of another pattern stand for parts of the value's result,
+     so they are unknown in `T`: `(let ($u $v) (a b) (Refl $u))` has the type
+     `(Equal %Undefined% %Undefined%)`.
+   - A meta-typed value is known by its kind only, as a meta-typed result is:
+     a pattern of that kind fits it. With `(: divmod (-> Number Number
+     Expression))`, `(let ($q $r) (divmod 7 3) (+ $q $r))` has the type
+     `Number`.
+   - `(let $x a (needB $x))` has no type when `(: a A)` and
+     `(: needB (-> B B))`.
+
+   `let*` is typed as the nested `let`s it stands for.
+8. **Gradual types.** `%Undefined%` matches any type at any depth. The
+   meta-type `Atom` accepts any atom as a parameter's type; as a value's type
+   it matches any type but a narrower meta-type, since the value's kind is
+   unknown. An atom which has no other type has the type `%Undefined%`.
+
+When automatic type checking is on, an atom without a type is not added to
+the space.
 
 ## Interpretation
 
@@ -301,6 +412,7 @@ return [((Error $atom (BadType $type $t)), $bindings) for $t in $no_match]
 Input:
 - $type1 - first type
 - $type2 - second type
+- $space - context atomspace
 - $bindings - current variable bindings
 
 Output:
@@ -312,8 +424,52 @@ if $type1 == %Undefined% or $type1 == Atom
 
 $type1 = <$type1 with each %Undefined% replaced by a fresh variable>
 $type2 = <$type2 with each %Undefined% replaced by a fresh variable>
-return [$b for $m in match_atoms($type1, $type2) for $b in merge($m, $bindings)]
+$matched = [$b for $m in match_atoms($type1, $type2) for $b in merge($m, $bindings)]
+if $matched != [] or <either type is not an expression>:
+    return $matched
+
+# conversion: types which differ as written may be equal by evaluation
+$t1 = normal_form(<$type1 with $bindings applied>, $space)
+$t2 = normal_form(<$type2 with $bindings applied>, $space)
+return [$b for $m in match_atoms($t1, $t2) for $b in merge($m, $bindings)]
+
+normal_form($type, $space):
+    if not(<$type is a non-empty expression>):
+        return $type
+    $held = <$type with each variable replaced by a fresh symbol>
+    # a computation that would decide something about a held symbol is held too
+    $results = metta($held, %Undefined%, $space, {}) without deciding about held symbols
+    if $results == [$r] and $r is neither Empty nor an error:
+        return <$r with each held symbol replaced by what it holds>
+    return <$type with each child $c replaced by normal_form($c, $space)>
 ```
+
+Types are equal up to evaluation (see [Typing](#typing), rule 5). Types which
+match as written match as before; otherwise both are brought to normal form
+and matched again. So `(VecN $t (+ 1 1))` matches `(VecN $t 2)`, and `(F True)`
+matches `Nat` when the space contains `(= (F True) Nat)`. A type is evaluated
+with its variables held, and no step may decide anything about a held
+variable, because its value depends on what the variable becomes. An
+equation applies only if it applies for every value of the held variables,
+and no other equation applies for some of them. An `Atom` parameter holds
+the syntax of its argument, which `if-equal` can compare. A demand for the
+value of a held index can evaluate the expression supplied for that index,
+so each demand is a separate suspended evaluation. Eager comparisons such
+as `==` wait for their operand values. A suspended evaluation is restored
+only when its own placeholder occurs exactly once in the result. `unify`
+and `decons-atom` may not take a held variable apart. A computation that
+would decide something about a held variable stays pending, and the steps
+around it go on. So with
+`(= (plus Z $m) $m)` and `(= (plus (S $k) $m) (S (plus $k $m)))`,
+`(plus (S $n) Z)` becomes `(S (plus $n Z))`, while `(plus $n Z)` stays, and
+`(F $b)` with `(= (F $x) (if (== $x True) Nat Bool))` becomes neither `Nat`
+nor `Bool`. A type whose evaluation calls another grounded function stays as
+written. Only an evaluation
+with exactly one result gives a normal form, so a part whose evaluation has
+several results, none, only errors, or does not finish within a step budget
+stays as written, and its own parts are brought to normal form in the same
+way. The type checks performed while evaluating a
+type compare types as written.
 
 `%Undefined%` is the unknown type at any depth: `(List %Undefined%)` matches
 `(List String)`, and `(-> %Undefined% %Undefined%)` matches `(-> Number Number)`.
@@ -403,6 +559,15 @@ return $result
 
 #### Check if function type is applicable (check_if_function_type_is_applicable)
 
+Each typing of the arguments is checked against the parameter types. A type such
+as `(F $b)` can compute the same type at different indices. While another
+argument can supply `$b`, comparing it with `(F True)` as written does not
+settle `$b`; the equality stays pending. Once every argument has been checked,
+the pending equalities are decided as their variables become known. When no
+other comparison can decide one, the match of each type as written is tried as a
+source of bindings. An equality that does not hold is an error at the argument's
+original position. Evaluation order is unchanged.
+
 ```
 Input:
 - $atom - function call to check
@@ -418,21 +583,36 @@ if <number of arguments in $func_type> != <number of arguments in $atom>:
     return [Err((Error $atom IncorrectNumberOfArguments), $bindings)]
 
 $errors = []
-$results = [$bindings]
+$results = [($bindings, [])]
 for $idx in range(1, len($atom)):
     $arg = $atom[$idx]
     $next = []
-    for $r in $results:
-        $check = check_argument_type($arg, $func_type[$idx], $space, $r)
+    for ($r, $pending) in $results:
+        $arg_type = $func_type[$idx]
+        if $arg_type ~ (: $x $t):
+            # a dependent position names the argument
+            $r = add_var_binding($r, $x, $arg)
+            $arg_type = $t
+        $check = check_argument_type($arg, $arg_type, $space, $r)
         for $c in $check:
             if $c ~ Err($t):
-                $errors += [(Error $atom (BadArgType ($idx - 1) $func_type[$idx] $t))]
-            if $c ~ Ok($b):
-                $next += [$b]
+                $errors += [(Error $atom (BadArgType $idx $arg_type $t))]
+            if $c ~ Ok($b, $more):
+                # $more: the equalities another argument may decide
+                $next += [($b, $pending + $more)]
     $results = $next
 
+# decide the pending equalities as the bindings now allow
+$resolved = []
+for ($r, $pending) in $results:
+    for $solution in solve_pending($pending, $r):
+        if $solution ~ Ok($b):
+            $resolved += [$b]
+        else:
+            $errors += [$solution.error]
+
 $next = []
-for $r in $results:
+for $r in $resolved:
     $matched = match_types($expected_type, $func_type.last, $r)
     if matched == []:
         $errors += [(Error $atom (BadType $expected_type $func_type.last))]
@@ -456,16 +636,18 @@ Input:
 - $bindings - current variable bindings
 
 Output:
-- [Err(Type) | Ok(Bindings)]
+- [Err(Type) | Ok(Bindings, PendingEqualities)]
 
 $actual_types = <list of the types of the $argument from the $space>
+# a variable has the one type of all its uses (see Typing, rule 2)
 $result = []
 for $t in $actual_types:
-    $matched = match_types($expected_type, $t, $bindings)
+    $matches = <match $expected_type and $t under $bindings,
+                deferring comparisons that need another argument, as above>
     if $matches == []:
         $result += [Err($t)]
     else:
-        $result += [Ok($m) for $m in $matches]
+        $result += [Ok($b, $pending) for ($b, $pending) in $matches]
 return $result
 ```
 
@@ -484,7 +666,8 @@ Output:
 $result = []
 $op = <head of the $atom tuple>
 $args = <tail of the $atom tuple>
-$arg_types = <list of the argument types extracted from $op_type>
+$arg_types = <list of the argument types extracted from $op_type,
+              with each dependent position (: $x $t) given as $t>
 for ($h, $hb) in metta($op, $op_type, $space, $bindings):
     if $h == Empty or $h ~ (Error ...):
         $result += [($h, $hb)]

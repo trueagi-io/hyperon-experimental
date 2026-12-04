@@ -292,13 +292,18 @@ impl Bindings {
         }
     }
 
-    fn add_var_equality_internal(mut self, a: &VariableAtom, b: &VariableAtom) -> BindingsSet {
+    fn add_var_equality_internal(self, a: &VariableAtom, b: &VariableAtom) -> BindingsSet {
+        self.add_var_equality_with(a, b, &Self::match_values)
+    }
+
+    fn add_var_equality_with(mut self, a: &VariableAtom, b: &VariableAtom,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         let result = match (self.binding_by_var.get(a), self.binding_by_var.get(b)) {
             (Some(&a_binding_id), Some(&b_binding_id))  =>
                 if a_binding_id == b_binding_id {
                     BindingsSet::from(self)
                 } else {
-                    self.merge_bindings(a_binding_id, b_binding_id)
+                    self.merge_bindings(a_binding_id, b_binding_id, match_values)
                 }
             (Some(&binding_id), None) => {
                 self.add_var_to_binding(binding_id, b.clone());
@@ -325,7 +330,8 @@ impl Bindings {
     }
 
     /// Internal function used by the [Bindings::add_var_equality] implementation
-    fn merge_bindings(mut self, a_binding_id: usize, b_binding_id: usize) -> BindingsSet {
+    fn merge_bindings(mut self, a_binding_id: usize, b_binding_id: usize,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         let a_binding = &self.bindings[a_binding_id];
         let b_binding = &self.bindings[b_binding_id];
         match (&a_binding.atom, &b_binding.atom) {
@@ -334,7 +340,7 @@ impl Bindings {
                     self.move_binding_to_binding(b_binding_id, a_binding_id);
                     BindingsSet::from(self)
                 } else {
-                    self.match_values(&a_atom, &b_atom)
+                    match_values(&self, a_atom, b_atom)
                 }
             },
             (None, Some(_)) => {
@@ -390,7 +396,14 @@ impl Bindings {
         }
     }
 
-    fn add_var_binding_internal<T1, T2>(mut self, var: T1, value: T2) -> BindingsSet
+    fn add_var_binding_internal<T1, T2>(self, var: T1, value: T2) -> BindingsSet
+        where T1: RefOrMove<VariableAtom>, T2: RefOrMove<Atom>
+    {
+        self.add_var_binding_with(var, value, &Self::match_values)
+    }
+
+    fn add_var_binding_with<T1, T2>(mut self, var: T1, value: T2,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet
         where T1: RefOrMove<VariableAtom>, T2: RefOrMove<Atom>
     {
         let trace_parameters = match log::log_enabled!(log::Level::Trace) {
@@ -405,7 +418,7 @@ impl Bindings {
                         if current == value.as_ref() {
                             BindingsSet::from(self)
                         } else {
-                            self.match_values(current, value.as_ref())
+                            match_values(&self, current, value.as_ref())
                         }
                     },
                     None => {
@@ -444,6 +457,13 @@ impl Bindings {
     /// assert_eq!(binds.merge(&incomp), BindingsSet::empty());
     /// ```
     pub fn merge(self, other: &Bindings) -> BindingsSet {
+        self.merge_with(other, Self::match_values)
+    }
+
+    /// Merge binding records with a comparison for conflicting assigned values.
+    /// The comparison returns compatible extensions of the current bindings.
+    pub fn merge_with(self, other: &Bindings,
+        match_values: impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         log::trace!("Bindings::merge: {} ^ {}", self, other);
         let trace_self = match log::log_enabled!(log::Level::Trace) {
             true => Some(self.clone()),
@@ -463,12 +483,12 @@ impl Bindings {
 
                 if let Some(first_binding) = other_vars_merged.get(binding_id) {
                     all_results.extend(results.into_iter()
-                        .flat_map(|r| r.add_var_equality_internal(first_binding, var)));
+                        .flat_map(|r| r.add_var_equality_with(first_binding, var, &match_values)));
                 } else {
                     let binding = other.get_binding(var).expect("Unexpected state");
                     if let Some(atom) = &binding.atom {
                         all_results.extend(results.into_iter()
-                            .flat_map(|r| r.add_var_binding_internal(var, atom)));
+                            .flat_map(|r| r.add_var_binding_with(var, atom, &match_values)));
                     } else {
                         all_results = results;
                     }
@@ -549,6 +569,19 @@ impl Bindings {
         bindings
     }
 
+    /// Keep a visible name for each group that contains a preferred variable.
+    /// This changes the representative while preserving the group's relations.
+    pub fn prefer_variable_representatives<'a>(&mut self, preferred: impl IntoIterator<Item = &'a VariableAtom>) {
+        let mut renamed = bitset::BitSet::with_capacity(self.bindings.index_upper_bound());
+        for var in preferred {
+            let Some(&binding_id) = self.binding_by_var.get(var) else { continue };
+            if !renamed.test(binding_id) {
+                self.bindings[binding_id].var = var.clone();
+                renamed.set(binding_id, true);
+            }
+        }
+    }
+
     /// Remove variable equalities from the Bindings and represent them as a
     /// variable values. Set of preferred variables is used to select the top
     /// level variable name. For example, variable bindings `{ $a = $b <- A }`
@@ -560,18 +593,7 @@ impl Bindings {
             true => Some(self.clone()),
             false => None
         };
-        let mut renamed = bitset::BitSet::with_capacity(self.bindings.index_upper_bound());
-        for var in preferred_vars {
-            match self.binding_by_var.get(&var) {
-                Some(&binding_id) => {
-                    if !renamed.test(binding_id) {
-                        self.bindings[binding_id].var = var.clone();
-                        renamed.set(binding_id, true);
-                    }
-                },
-                None => {},
-            }
-        }
+        self.prefer_variable_representatives(preferred_vars);
         for (var, binding_id) in &mut self.binding_by_var {
             let binding = &self.bindings[*binding_id];
             if binding.var != *var {
@@ -647,6 +669,11 @@ impl Bindings {
     /// ```
     pub fn iter(&self) -> BindingsIter<'_> {
         BindingsIter { bindings: self, delegate: self.binding_by_var.iter() }
+    }
+
+    /// Returns whether the current bindings mention this variable.
+    pub fn contains_var(&self, var: &VariableAtom) -> bool {
+        self.binding_by_var.contains_key(var)
     }
 
     /// An iterator visiting all variables in arbitrary order.

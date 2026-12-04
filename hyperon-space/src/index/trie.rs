@@ -1,4 +1,5 @@
 use super::storage::AtomStorage as HashableStorage;
+use super::PrefixKey;
 
 use hyperon_atom::*;
 use hyperon_atom::matcher::*;
@@ -272,6 +273,28 @@ impl<D: DuplicationStrategy> AtomTrie<D> {
     pub fn query<'a, I: Debug + Clone + Iterator<Item=QueryKey<'a>>>(&self, key: I) -> BindingsSet {
         let mut mapper = CachingMapper::new(|v: &VariableAtom| v.clone().make_unique());
         self.query_internal(self.root, key, &mut mapper)
+    }
+
+    pub(super) fn may_match_prefix(&self, prefix: &[PrefixKey<'_>]) -> bool {
+        let mut node = self.root;
+        for token in prefix {
+            if self.nodes[node].iter_match(AtomMatchMode::Unification).next().is_some() {
+                return true;
+            }
+
+            let key = match token {
+                PrefixKey::StartExpr(size) if *size < TK_MAX_EXPRESSION_SIZE =>
+                    Some(TrieKey::start_expr(*size)),
+                PrefixKey::Symbol(atom @ Atom::Symbol(_)) =>
+                    self.keys.get_key(AtomMatchMode::Equality, atom).1,
+                _ => return true,
+            };
+            let Some(&next) = key.as_ref().and_then(|key| self.index.get(&(node, *key))) else {
+                return false;
+            };
+            node = next;
+        }
+        !self.nodes[node].is_leaf()
     }
 
     // TODO: write an algorithm which returns an iterator instead of collected result

@@ -174,6 +174,13 @@ pub trait Space: std::fmt::Debug + std::fmt::Display {
     /// ```
     fn query(&self, query: &Atom) -> BindingsSet;
 
+    /// Conservatively tests whether a single-atom query with this fixed
+    /// prefix could return a result. Spaces without an index may use the
+    /// default answer and run the complete query.
+    fn may_match_prefix(&self, _prefix: &[index::PrefixKey<'_>]) -> bool {
+        true
+    }
+
     /// Executes `pattern` query on the space and for each result substitutes
     /// variables in `template` by the values from `pattern`. Returns results
     /// of the substitution.
