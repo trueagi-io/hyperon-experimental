@@ -42,7 +42,7 @@ impl CustomExecute for PragmaOp {
         let key = <&SymbolAtom>::try_from(args.get(0).ok_or_else(arg_error)?).map_err(|_| "pragma! expects symbol atom as a key")?.name();
         let value = args.get(1).ok_or_else(arg_error)?;
         match key {
-            "max-stack-depth" => {
+            "max-stack-depth" | "max-type-depth" => {
                 value.to_string().parse::<usize>().map_err(|_| "UnsignedIntegerIsExpected")?;
             },
             _ => {},
@@ -488,6 +488,224 @@ mod tests {
         assert_eq!(run_program("!(let $x (input $y) (output $x))"), Ok(vec![vec![expr!("output" ("input" y))]]));
         assert_eq!(run_program("!(let (quote ($sv $st)) (sealed () (quote ($x (output $x))))
                (let $sv (input $x) $st))"), Ok(vec![vec![expr!("output" ("input" x))]]));
+    }
+
+    #[test]
+    fn argument_order_does_not_decide_typability() {
+        // (F $b) is known only after the second argument binds $b. The call
+        // is well typed in either order; an ill-typed call is still refused.
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (: zero Nat)
+            (: tagT (Tag True))
+            (= (F $x) (if (== $x True) Nat Bool))
+            (: f-first (-> (F $b) (Tag $b) Symbol))
+            (: f-last (-> (Tag $b) (F $b) Symbol))
+            (= (f-first $v $t) first)
+            (= (f-last $t $v) last)
+            !(collapse (get-type (f-first zero tagT)))
+            !(collapse (get-type (f-last tagT zero)))
+            !(collapse (get-type (f-first False tagT)))
+            !(f-first zero tagT)
+            !(f-last tagT zero)
+        ";
+        let accepted = Atom::expr([sym!("Symbol")]);
+        assert_eq!(run_program(program), Ok(vec![
+            vec![accepted.clone()], vec![accepted], vec![UNIT_ATOM],
+            vec![sym!("first")], vec![sym!("last")],
+        ]));
+    }
+
+    #[test]
+    fn argument_order_does_not_decide_the_typings() {
+        // A typing that a parameter rejects only while it is open still
+        // counts once later arguments bind it, also when another typing of
+        // the same argument fits at once: both orders give both results.
+        let program = "
+            (: Tag (-> Bool Type))
+            (: Nat Type)
+            (: R (-> Bool Type))
+            (= (F True) Nat)
+            (= (F False) Nat)
+            (: value (F True))
+            (: value Nat)
+            (: tag (Tag True))
+            (: tag (Tag False))
+            (: first (-> (F $b) (Tag $b) (R $b)))
+            (: last (-> (Tag $b) (F $b) (R $b)))
+            !(get-type (first value tag))
+            !(get-type (last tag value))
+        ";
+        let typings = |results: &Vec<Atom>| {
+            let mut typings: Vec<String> = results.iter().map(|typ| typ.to_string()).collect();
+            typings.sort();
+            typings.dedup();
+            typings
+        };
+        let results = run_program(program).unwrap();
+        assert_eq!(typings(&results[0]), vec!["(R False)", "(R True)"]);
+        assert_eq!(typings(&results[1]), vec!["(R False)", "(R True)"]);
+    }
+
+    #[test]
+    fn arguments_that_each_bind_what_the_other_waits_for() {
+        // The first argument binds $a and leaves (G $b) waiting; the second
+        // binds $b and leaves (G $a) waiting. Both are decided at the end,
+        // in either order of the parameters.
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (: R2 (-> Bool Bool Type))
+            (: Pair (-> Type Type Type))
+            (= (G True) Nat)
+            (= (G False) Nat)
+            (: left (Pair (Tag True) Nat))
+            (: right (Pair (Tag False) Nat))
+            (: both (-> (Pair (Tag $a) (G $b)) (Pair (Tag $b) (G $a)) (R2 $a $b)))
+            (: both-swapped (-> (Pair (Tag $b) (G $a)) (Pair (Tag $a) (G $b)) (R2 $a $b)))
+            !(get-type (both left right))
+            !(get-type (both-swapped right left))
+        ";
+        let results = run_program(program).unwrap();
+        let typings: Vec<Vec<String>> = results.iter().map(|r| r.iter().map(|t| t.to_string()).collect()).collect();
+        assert_eq!(typings, vec![vec!["(R2 True False)"], vec!["(R2 True False)"]]);
+    }
+
+    #[test]
+    fn comparing_computed_types_does_not_choose_an_index_early() {
+        // Both applications of F mean Nat. An exact match against F True
+        // is not evidence that the index has to be True.
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (: R (-> Bool Type))
+            (= (F True) Nat)
+            (= (F False) Nat)
+            (: yes (F True))
+            (: no (F False))
+            (: tag (Tag False))
+            (: first (-> (F $b) (Tag $b) (R $b)))
+            (: last (-> (Tag $b) (F $b) (R $b)))
+            (: either (-> (F $b) (F $b) (R $b)))
+            (: Pair (-> Type Type Type))
+            (: same (Pair $a $a))
+            (: aliased (-> (Pair $u $v) (F $v) (Tag $u) (R $v)))
+            (= (first $v $t) (r $t))
+            (= (last $t $v) (r $t))
+            !(get-type (first yes tag))
+            !(get-type (last tag yes))
+            !(first yes tag)
+            !(last tag yes)
+            !(get-type (aliased same yes tag))
+            !(get-type (either yes no))
+            !(get-type (either no yes))
+        ";
+        let results = run_program(program).unwrap();
+        use hyperon_atom::gnd::bool::Bool;
+        let false_type = expr!("R" {Bool(false)});
+        let true_type = expr!("R" {Bool(true)});
+        assert_eq!(results[0], vec![false_type.clone()]);
+        assert_eq!(results[1], vec![false_type.clone()]);
+        assert_eq!(results[2], vec![expr!("r" "tag")]);
+        assert_eq!(results[3], vec![expr!("r" "tag")]);
+        assert_eq!(results[4], vec![false_type.clone()]);
+        for types in &results[5..] {
+            assert_eq!(types.len(), 2);
+            assert!(types.contains(&true_type) && types.contains(&false_type));
+        }
+    }
+
+    #[test]
+    fn pending_type_comparison_accounts_for_computed_arguments() {
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (= (F 2 True) Nat)
+            (: zero Nat)
+            (: yes (Tag True))
+            (: no (Tag False))
+            (: first (-> (F (+ 1 1) $b) (Tag $b) Symbol))
+            (: last (-> (Tag $b) (F (+ 1 1) $b) Symbol))
+            !(get-type (first zero yes))
+            !(get-type (last yes zero))
+            !(get-type (first zero no))
+            !(get-type (last no zero))
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![sym!("Symbol")], vec![sym!("Symbol")], vec![], vec![],
+        ]));
+    }
+
+    #[test]
+    fn one_argument_can_supply_its_own_index() {
+        let program = "
+            (: Nat Type)
+            (: R (-> Bool Type))
+            (: Pair (-> Type Bool Type))
+            (: Riap (-> Bool Type Type))
+            (= (F True) Nat)
+            (= (F False) Nat)
+            (: p (Pair (F True) False))
+            (: q (Riap False (F True)))
+            (: f (-> (Pair (F $b) $b) (R $b)))
+            (: g (-> (Riap $b (F $b)) (R $b)))
+            !(get-type (f p))
+            !(get-type (g q))
+        ";
+        let expected = expr!("R" {hyperon_atom::gnd::bool::Bool(false)});
+        assert_eq!(run_program(program), Ok(vec![vec![expected.clone()], vec![expected]]));
+    }
+
+    #[test]
+    fn equation_can_reduce_an_arrow_application() {
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (= (-> True Symbol) Nat)
+            (= (-> False Symbol) Nat)
+            (: zero Nat)
+            (: tag (Tag False))
+            (: first (-> (-> $b Symbol) (Tag $b) Symbol))
+            (: last (-> (Tag $b) (-> $b Symbol) Symbol))
+            !(get-type (first zero tag))
+            !(get-type (last tag zero))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("Symbol")], vec![sym!("Symbol")]]));
+    }
+
+    #[test]
+    fn embedded_instruction_can_reduce_an_open_type() {
+        let program = "
+            (: Nat Type)
+            (: Tag (-> Bool Type))
+            (: zero Nat)
+            (: tag (Tag True))
+            (: first (-> (unify $b True Nat Bool) (Tag $b) Symbol))
+            (: last (-> (Tag $b) (unify $b True Nat Bool) Symbol))
+            !(get-type (first zero tag))
+            !(get-type (last tag zero))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("Symbol")], vec![sym!("Symbol")]]));
+    }
+
+    #[test]
+    fn computed_type_can_observe_its_argument_syntax() {
+        let program = "
+            (: Nat Type)
+            (: Pair (-> Bool Atom Type))
+            (: R (-> Bool Type))
+            (= (G True) Symbol)
+            (= (G False) Symbol)
+            (= (Pair False (G True)) Nat)
+            (= (Pair False (G False)) Bool)
+            (: value (Pair False (G True)))
+            (: check (-> (Pair $b (G $b)) (R $b)))
+            !(get-type (check value))
+            !(Pair False (G True))
+            !(Pair False (G False))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![], vec![sym!("Nat")], vec![sym!("Bool")]]));
     }
 
     #[test]

@@ -419,7 +419,23 @@
         (return $then)
         (eval (if-equal $type2 Atom
           (return $then)
-          (unify $type1 $type2 (return $then) (return $else)) ))))))))))
+          (chain (eval (undefined-to-variables $type1)) $known1
+            (chain (eval (undefined-to-variables $type2)) $known2
+              (unify $known1 $known2 (return $then) (return $else)) ))))))))))))
+
+(@doc undefined-to-variables
+  (@desc "Replaces each %Undefined% inside a type by a fresh variable, so that an unknown part of a type matches any type")
+  (@params (
+    (@param "Type")))
+  (@return "Type with each %Undefined% replaced by a fresh variable"))
+(= (undefined-to-variables $type)
+  (function (eval (if-equal $type %Undefined%
+    (return $unknown)
+    (chain (eval (get-metatype $type)) $meta
+      (eval (if-equal $meta Expression
+        (chain (eval (map-atom $type $part (eval (undefined-to-variables $part)))) $mapped
+          (return $mapped))
+        (return $type) )))))))
 
 (@doc first-from-pair
   (@desc "Gets a pair as a first argument and returns first atom from pair")
@@ -1243,7 +1259,8 @@
 Possible pragmas:
   (pragma! type-check auto) - check type of the atom before evaluation
   (pragma! interpreter bare-minimal) - use minimal MeTTa semantics when evaluating atom
-  (pragma! max-stack-depth <number>) - limit depth of the interpreter's stack, 0 - no limit (default behavior)")
+  (pragma! max-stack-depth <number>) - limit depth of the interpreter's stack, 0 - no limit (default behavior)
+  (pragma! max-type-depth <number>) - limit depth of the subtype derivations, 0 - no limit (default behavior). Declared types have depth 0. Type enumeration left unfinished at the limit returns TypeSearchLimit; a positive type check may finish before enumeration does.")
   (@params (
     (@param "Key's name")
     (@param "New value")))

@@ -260,22 +260,23 @@ impl Bindings {
     }
 
     fn resolve_vars_in_atom<'a>(&'a self, mut atom: Atom, used_vars: HashSet<&'a VariableAtom>) -> VarResolutionResult<Atom> {
-        for i in atom.iter_mut() {
-            match i {
-                Atom::Variable(var) if used_vars.contains(var) => return VarResolutionResult::Loop,
-                Atom::Variable(var) => {
-                    let mut used_vars = used_vars.clone();
-                    used_vars.insert(var);
-                    match self.resolve_internal(var, used_vars) {
-                        VarResolutionResult::Some(atom) => { *i = atom },
-                        VarResolutionResult::Loop => return VarResolutionResult::Loop,
-                        VarResolutionResult::None => {},
-                    }
-                },
-                _ => {},
+        let result = substitute_vars_in_atom(&mut atom, |var| {
+            if used_vars.contains(var) {
+                Err(())
+            } else {
+                let mut used_vars = used_vars.clone();
+                used_vars.insert(var);
+                match self.resolve_internal(var, used_vars) {
+                    VarResolutionResult::Some(value) => Ok(Some(value)),
+                    VarResolutionResult::Loop => Err(()),
+                    VarResolutionResult::None => Ok(None),
+                }
             }
+        });
+        match result {
+            Ok(_) => VarResolutionResult::Some(atom),
+            Err(()) => VarResolutionResult::Loop,
         }
-        VarResolutionResult::Some(atom)
     }
 
     /// Asserts equality between two [VariableAtom]s.  If the existing bindings for `a` and `b` are
@@ -291,13 +292,18 @@ impl Bindings {
         }
     }
 
-    fn add_var_equality_internal(mut self, a: &VariableAtom, b: &VariableAtom) -> BindingsSet {
+    fn add_var_equality_internal(self, a: &VariableAtom, b: &VariableAtom) -> BindingsSet {
+        self.add_var_equality_with(a, b, &Self::match_values)
+    }
+
+    fn add_var_equality_with(mut self, a: &VariableAtom, b: &VariableAtom,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         let result = match (self.binding_by_var.get(a), self.binding_by_var.get(b)) {
             (Some(&a_binding_id), Some(&b_binding_id))  =>
                 if a_binding_id == b_binding_id {
                     BindingsSet::from(self)
                 } else {
-                    self.merge_bindings(a_binding_id, b_binding_id)
+                    self.merge_bindings(a_binding_id, b_binding_id, match_values)
                 }
             (Some(&binding_id), None) => {
                 self.add_var_to_binding(binding_id, b.clone());
@@ -324,18 +330,17 @@ impl Bindings {
     }
 
     /// Internal function used by the [Bindings::add_var_equality] implementation
-    fn merge_bindings(mut self, a_binding_id: usize, b_binding_id: usize) -> BindingsSet {
+    fn merge_bindings(mut self, a_binding_id: usize, b_binding_id: usize,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         let a_binding = &self.bindings[a_binding_id];
         let b_binding = &self.bindings[b_binding_id];
         match (&a_binding.atom, &b_binding.atom) {
             (Some(a_atom), Some(b_atom)) => {
                 if a_atom == b_atom {
-                    let a_binding = a_binding.id;
-                    let b_binding = self.bindings.remove(b_binding.id);
-                    self.add_var_to_binding(a_binding, b_binding.var);
+                    self.move_binding_to_binding(b_binding_id, a_binding_id);
                     BindingsSet::from(self)
                 } else {
-                    self.match_values(&a_atom, &b_atom)
+                    match_values(&self, a_atom, b_atom)
                 }
             },
             (None, Some(_)) => {
@@ -391,7 +396,14 @@ impl Bindings {
         }
     }
 
-    fn add_var_binding_internal<T1, T2>(mut self, var: T1, value: T2) -> BindingsSet
+    fn add_var_binding_internal<T1, T2>(self, var: T1, value: T2) -> BindingsSet
+        where T1: RefOrMove<VariableAtom>, T2: RefOrMove<Atom>
+    {
+        self.add_var_binding_with(var, value, &Self::match_values)
+    }
+
+    fn add_var_binding_with<T1, T2>(mut self, var: T1, value: T2,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet
         where T1: RefOrMove<VariableAtom>, T2: RefOrMove<Atom>
     {
         let trace_parameters = match log::log_enabled!(log::Level::Trace) {
@@ -406,7 +418,7 @@ impl Bindings {
                         if current == value.as_ref() {
                             BindingsSet::from(self)
                         } else {
-                            self.match_values(current, value.as_ref())
+                            match_values(&self, current, value.as_ref())
                         }
                     },
                     None => {
@@ -445,6 +457,13 @@ impl Bindings {
     /// assert_eq!(binds.merge(&incomp), BindingsSet::empty());
     /// ```
     pub fn merge(self, other: &Bindings) -> BindingsSet {
+        self.merge_with(other, Self::match_values)
+    }
+
+    /// Merge binding records with a comparison for conflicting assigned values.
+    /// The comparison returns compatible extensions of the current bindings.
+    pub fn merge_with(self, other: &Bindings,
+        match_values: impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         log::trace!("Bindings::merge: {} ^ {}", self, other);
         let trace_self = match log::log_enabled!(log::Level::Trace) {
             true => Some(self.clone()),
@@ -464,12 +483,12 @@ impl Bindings {
 
                 if let Some(first_binding) = other_vars_merged.get(binding_id) {
                     all_results.extend(results.into_iter()
-                        .flat_map(|r| r.add_var_equality_internal(first_binding, var)));
+                        .flat_map(|r| r.add_var_equality_with(first_binding, var, &match_values)));
                 } else {
                     let binding = other.get_binding(var).expect("Unexpected state");
                     if let Some(atom) = &binding.atom {
                         all_results.extend(results.into_iter()
-                            .flat_map(|r| r.add_var_binding_internal(var, atom)));
+                            .flat_map(|r| r.add_var_binding_with(var, atom, &match_values)));
                     } else {
                         all_results = results;
                     }
@@ -550,6 +569,19 @@ impl Bindings {
         bindings
     }
 
+    /// Keep a visible name for each group that contains a preferred variable.
+    /// This changes the representative while preserving the group's relations.
+    pub fn prefer_variable_representatives<'a>(&mut self, preferred: impl IntoIterator<Item = &'a VariableAtom>) {
+        let mut renamed = bitset::BitSet::with_capacity(self.bindings.index_upper_bound());
+        for var in preferred {
+            let Some(&binding_id) = self.binding_by_var.get(var) else { continue };
+            if !renamed.test(binding_id) {
+                self.bindings[binding_id].var = var.clone();
+                renamed.set(binding_id, true);
+            }
+        }
+    }
+
     /// Remove variable equalities from the Bindings and represent them as a
     /// variable values. Set of preferred variables is used to select the top
     /// level variable name. For example, variable bindings `{ $a = $b <- A }`
@@ -561,18 +593,7 @@ impl Bindings {
             true => Some(self.clone()),
             false => None
         };
-        let mut renamed = bitset::BitSet::with_capacity(self.bindings.index_upper_bound());
-        for var in preferred_vars {
-            match self.binding_by_var.get(&var) {
-                Some(&binding_id) => {
-                    if !renamed.test(binding_id) {
-                        self.bindings[binding_id].var = var.clone();
-                        renamed.set(binding_id, true);
-                    }
-                },
-                None => {},
-            }
-        }
+        self.prefer_variable_representatives(preferred_vars);
         for (var, binding_id) in &mut self.binding_by_var {
             let binding = &self.bindings[*binding_id];
             if binding.var != *var {
@@ -650,6 +671,11 @@ impl Bindings {
         BindingsIter { bindings: self, delegate: self.binding_by_var.iter() }
     }
 
+    /// Returns whether the current bindings mention this variable.
+    pub fn contains_var(&self, var: &VariableAtom) -> bool {
+        self.binding_by_var.contains_key(var)
+    }
+
     /// An iterator visiting all variables in arbitrary order.
     pub fn vars(&self) -> impl Iterator<Item=&VariableAtom> {
         self.binding_by_var.keys()
@@ -704,33 +730,18 @@ impl Bindings {
                 }
             }).collect();
 
+        let removed = self.removal_replacements(&to_remove);
         atom.iter_mut().for_each(|atom| match atom {
-            Atom::Variable(var) => {
-                if to_remove.contains(&var) {
-                    match self.resolve(var) {
-                        Some(mut value) => {
-                            value.iter_mut().for_each(|atom| match atom {
-                                Atom::Variable(var) if to_remove.contains(&var) => {
-                                    self.rename_var(var, &to_remove).map(|var| {
-                                        *atom = var;
-                                    });
-                                },
-                                _ => {},
-                            });
-                            *atom = value;
-                        },
-                        None => {},
-                    }
+            Atom::Variable(var) if to_remove.contains(var) => {
+                if let Some(mut value) = self.resolve(var) {
+                    apply_bindings_to_atom_mut(&mut value, &removed);
+                    *atom = value;
                 }
             },
             _ => {},
         });
-        let mut removed = Bindings::new();
-        for var in to_remove {
-            let atom = self.remove_var_from_binding(&var);
-            if let Some(atom) = atom {
-                removed = removed.add_var_binding(var, atom).unwrap();
-            }
+        for var in &to_remove {
+            self.remove_var_from_binding(var);
         }
         for binding in &mut self.bindings {
             match &mut binding.atom {
@@ -745,17 +756,55 @@ impl Bindings {
         }
     }
 
-    fn rename_var(&self, var: &VariableAtom, to_remove: &HashSet<VariableAtom>) -> Option<Atom> {
-        let renamed = match self.get_binding(var) {
-            None => None,
-            Some(binding) =>
-                match self.binding_by_var.iter().filter(|(v, &b)| b == binding.id && !to_remove.contains(*v)).next() {
-                    None => None,
-                    Some((v, _)) => Some(Atom::Variable(v.clone())),
-                },
-        };
-        log::trace!("Bindings::rename_var: {} -> {:?}", var, renamed);
-        renamed
+    /// What each variable leaving the store stands for afterwards, decided
+    /// by its group alone, so that every variable of one group is replaced
+    /// alike in whatever order they leave: a variable the group keeps, else
+    /// the group's value, else one name for the whole group.
+    fn removal_replacements(&self, to_remove: &HashSet<VariableAtom>) -> Bindings {
+        #[derive(Default)]
+        struct Representatives<'a> {
+            kept: Option<&'a VariableAtom>,
+            leaving: Option<&'a VariableAtom>,
+        }
+
+        let mut replacements = Bindings::new();
+        // A variable alone in its group stands for the group's value, if any.
+        let mut shared: Option<HashMap<usize, Representatives<'_>>> = None;
+        for var in to_remove {
+            let Some(&binding_id) = self.binding_by_var.get(var) else { continue };
+            let binding = &self.bindings[binding_id];
+            if binding.count == 1 {
+                if let Some(value) = &binding.atom {
+                    replacements = replacements.add_var_binding(var.clone(), value.clone()).unwrap();
+                }
+            } else {
+                shared.get_or_insert_with(HashMap::new).entry(binding_id).or_default();
+            }
+        }
+        let Some(mut shared) = shared else { return replacements };
+        for (var, binding_id) in &self.binding_by_var {
+            if let Some(group) = shared.get_mut(binding_id) {
+                let representative = if to_remove.contains(var) {
+                    &mut group.leaving
+                } else {
+                    &mut group.kept
+                };
+                representative.get_or_insert(var);
+            }
+        }
+        for var in to_remove {
+            let Some(&binding_id) = self.binding_by_var.get(var) else { continue };
+            let Some(group) = shared.get(&binding_id) else { continue };
+            let replacement = match (group.kept, &self.bindings[binding_id].atom) {
+                (Some(kept), _) => Some(Atom::Variable(kept.clone())),
+                (None, Some(value)) => Some(value.clone()),
+                (None, None) => group.leaving.filter(|name| *name != var).map(|name| Atom::Variable(name.clone())),
+            };
+            if let Some(replacement) = replacement {
+                replacements = replacements.add_var_binding(var.clone(), replacement).unwrap();
+            }
+        }
+        replacements
     }
 }
 
@@ -1129,7 +1178,7 @@ fn match_atoms_recursively(left: &Atom, right: &Atom) -> BindingsSet {
         (_, Atom::Grounded(b)) if b.as_grounded().as_match().is_some() => {
             b.as_grounded().as_match().unwrap().match_(left).collect()
         },
-        (Atom::Grounded(a), Atom::Grounded(b)) if a.eq_gnd(AsRef::as_ref(b)) => BindingsSet::single(),
+        (Atom::Grounded(a), Atom::Grounded(b)) if crate::gnd::gnd_eq(&**a, &**b) => BindingsSet::single(),
         _ => BindingsSet::empty(),
     };
     log::trace!("match_atoms_recursively: {} ~ {} => {}", left, right, res);
@@ -1163,19 +1212,14 @@ pub fn apply_bindings_to_atom_mut(atom: &mut Atom, bindings: &Bindings) {
         true => Some(atom.clone()),
         false => None,
     };
-    let mut updated = false;
-    if !bindings.is_empty() {
-        atom.iter_mut().for_each(|atom| match atom {
-            Atom::Variable(var) => {
-                bindings.resolve(var).map(|value| {
-                    *atom = value;
-                    updated = true;
-                });
-            },
-            _ => {},
-        });
-    }
+    let updated = !bindings.is_empty() && match substitute_vars_in_atom::<std::convert::Infallible>(
+        atom, |var| Ok(bindings.resolve(var))) {
+        Ok(updated) => updated,
+        Err(never) => match never {},
+    };
     if updated {
+        // Preserve the existing behavior when the root variable itself is
+        // replaced by an evaluated expression.
         match atom {
             Atom::Expression(e) => e.evaluated = false,
             _ => {},
@@ -1183,6 +1227,55 @@ pub fn apply_bindings_to_atom_mut(atom: &mut Atom, bindings: &Bindings) {
     }
     if let Some(atom_copy) = trace_atom {
         log::trace!("apply_bindings_to_atom: {} | {} -> {}", atom_copy, bindings, atom);
+    }
+}
+
+/// Substitutes resolved variables and invalidates their enclosing expressions.
+/// Unchanged children and inserted values retain their own evaluated marks;
+/// the resolver is responsible for substitutions within an inserted value.
+/// The explicit stack keeps expression depth off the native call stack.
+fn substitute_vars_in_atom<E>(atom: &mut Atom,
+    mut resolve: impl FnMut(&VariableAtom) -> Result<Option<Atom>, E>) -> Result<bool, E> {
+    struct Frame<'a> {
+        children: std::slice::IterMut<'a, Atom>,
+        evaluated: &'a mut bool,
+        previous_updated: bool,
+    }
+
+    let mut frames: Vec<Frame<'_>> = Vec::new();
+    let mut current = atom;
+    let mut updated = false;
+    loop {
+        match current {
+            Atom::Variable(var) => {
+                if let Some(value) = resolve(var)? {
+                    *current = value;
+                    updated = true;
+                }
+            },
+            Atom::Expression(ExpressionAtom { children, evaluated }) => {
+                let mut children = children.as_vec_mut().iter_mut();
+                if let Some(child) = children.next() {
+                    frames.push(Frame { children, evaluated, previous_updated: updated });
+                    updated = false;
+                    current = child;
+                    continue;
+                }
+            },
+            _ => {},
+        }
+        loop {
+            let Some(frame) = frames.last_mut() else { return Ok(updated) };
+            if let Some(child) = frame.children.next() {
+                current = child;
+                break;
+            }
+            let frame = frames.pop().unwrap();
+            if updated {
+                *frame.evaluated = false;
+            }
+            updated |= frame.previous_updated;
+        }
     }
 }
 
@@ -1239,6 +1332,9 @@ fn atoms_are_equivalent_with_bindings<'a>(left: &'a Atom, right: &'a Atom,
 
 #[cfg(test)]
 mod test {
+    use crate::gnd::bool::{Bool, ATOM_TYPE_BOOL};
+    use crate::gnd::number::{Number, ATOM_TYPE_NUMBER};
+    use crate::gnd::str::{Str, ATOM_TYPE_STRING};
     use hyperon_common::assert_eq_no_order;
     use super::*;
 
@@ -1386,6 +1482,111 @@ mod test {
             expr!((a)  b   b a),
             expr!( x ("v") x y),
             vec![bind!{x: expr!((a)), b: expr!(("v")), x: expr!(b), y: expr!(a)}]);
+    }
+
+    #[derive(PartialEq, Clone, Debug)]
+    enum ForeignPrimitive {
+        Number(i64),
+        String(&'static str),
+        Bool(bool),
+        RejectingNumber(i64),
+    }
+
+    impl Display for ForeignPrimitive {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(out, "{self:?}")
+        }
+    }
+
+    impl Grounded for ForeignPrimitive {
+        fn type_(&self) -> Atom {
+            match self {
+                Self::Number(_) | Self::RejectingNumber(_) => ATOM_TYPE_NUMBER,
+                Self::String(_) => ATOM_TYPE_STRING,
+                Self::Bool(_) => ATOM_TYPE_BOOL,
+            }
+        }
+
+        fn serialize(&self, serializer: &mut dyn serial::Serializer) -> serial::Result {
+            match self {
+                Self::Number(value) | Self::RejectingNumber(value) => serializer.serialize_i64(*value),
+                Self::String(value) => serializer.serialize_str(value),
+                Self::Bool(value) => serializer.serialize_bool(*value),
+            }
+        }
+
+        fn as_match(&self) -> Option<&dyn CustomMatch> {
+            match self {
+                Self::RejectingNumber(_) => Some(self),
+                _ => None,
+            }
+        }
+    }
+
+    impl CustomMatch for ForeignPrimitive {
+        fn match_(&self, _other: &Atom) -> MatchResultIter {
+            Box::new(std::iter::empty())
+        }
+    }
+
+    #[test]
+    fn grounded_fallback_matches_primitives_across_representations() {
+        for (native, foreign, different) in [
+            (Atom::gnd(Number::Integer(42)), ForeignPrimitive::Number(42), ForeignPrimitive::Number(43)),
+            (Atom::gnd(Str::from_str("value")), ForeignPrimitive::String("value"), ForeignPrimitive::String("other")),
+            (Atom::gnd(Bool(true)), ForeignPrimitive::Bool(true), ForeignPrimitive::Bool(false)),
+        ] {
+            let foreign = Atom::gnd(foreign);
+            let different = Atom::gnd(different);
+            assert_eq!(native, foreign);
+            assert_match(native.clone(), foreign.clone(), vec![Bindings::new()]);
+            assert_match(foreign, native.clone(), vec![Bindings::new()]);
+            assert_match(native.clone(), different.clone(), vec![]);
+            assert_match(different, native, vec![]);
+        }
+    }
+
+    #[test]
+    fn custom_match_takes_precedence_over_grounded_equality() {
+        let rejecting = Atom::gnd(ForeignPrimitive::RejectingNumber(42));
+        let foreign = Atom::gnd(ForeignPrimitive::Number(42));
+        let native = Atom::gnd(Number::Integer(42));
+
+        // The two foreign values share a Rust wrapper and serialize equally.
+        assert_eq!(foreign, rejecting);
+        assert_eq!(native, rejecting);
+        assert_match(native.clone(), rejecting.clone(), vec![]);
+        assert_match(rejecting, native, vec![]);
+    }
+
+    #[derive(PartialEq, Clone, Debug)]
+    struct OpaquePrimitive(Atom);
+
+    impl Display for OpaquePrimitive {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("opaque primitive")
+        }
+    }
+
+    impl Grounded for OpaquePrimitive {
+        fn type_(&self) -> Atom {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn grounded_fallback_rejects_failed_serialization() {
+        for (native, typ) in [
+            (Atom::gnd(Number::Integer(42)), ATOM_TYPE_NUMBER),
+            (Atom::gnd(Str::from_str("value")), ATOM_TYPE_STRING),
+            (Atom::gnd(Bool(true)), ATOM_TYPE_BOOL),
+        ] {
+            let opaque = Atom::gnd(OpaquePrimitive(typ));
+            assert_ne!(native, opaque);
+            assert_ne!(opaque, native);
+            assert_match(native.clone(), opaque.clone(), vec![]);
+            assert_match(opaque, native, vec![]);
+        }
     }
 
     #[derive(PartialEq, Clone, Debug)]
@@ -1667,6 +1868,85 @@ mod test {
     }
 
     #[test]
+    fn bindings_add_var_equality_keeps_all_vars_when_equal_value_classes_merge(
+    ) -> Result<(), &'static str> {
+        let x = VariableAtom::new("x");
+        let y = VariableAtom::new("y");
+        let a = VariableAtom::new("a");
+        let b = VariableAtom::new("b");
+        let bindings = Bindings::new()
+            .add_var_equality(&x, &y)?
+            .add_var_equality(&a, &b)?
+            .add_var_binding(&x, expr!("Z"))?
+            .add_var_binding(&a, expr!("Z"))?
+            .add_var_equality(&x, &a)?;
+
+        assert_eq!(bindings.resolve(&x), Some(expr!("Z")));
+        assert_eq!(bindings.resolve(&y), Some(expr!("Z")));
+        assert_eq!(bindings.resolve(&a), Some(expr!("Z")));
+        assert_eq!(bindings.resolve(&b), Some(expr!("Z")));
+        assert_eq!(
+            Bindings::new().merge(&bindings),
+            BindingsSet::from(bind! { x: expr!("Z"), y: expr!("Z"), a: expr!("Z"), b: expr!("Z") })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_equal_value_class_merge_preserves_aliases_across_orders(
+    ) -> Result<(), &'static str> {
+        for left_size in 1..=3 {
+            for right_size in 1..=3 {
+                for bind_first in 0..4 {
+                    for reverse in [false, true] {
+                        for use_last in [false, true] {
+                            let vars: Vec<_> = (0..left_size + right_size)
+                                .map(|i| VariableAtom::new(format!("v{i}"))).collect();
+                            let groups = [&vars[..left_size], &vars[left_size..]];
+                            let mut bindings = Bindings::new();
+                            for (i, group) in groups.iter().enumerate() {
+                                if bind_first & (1 << i) != 0 {
+                                    bindings = bindings.add_var_binding(&group[0], expr!("Box" "Z"))?;
+                                }
+                                for var in &group[1..] {
+                                    bindings = bindings.add_var_equality(&group[0], var)?;
+                                }
+                                if bind_first & (1 << i) == 0 {
+                                    bindings = bindings.add_var_binding(&group[0], expr!("Box" "Z"))?;
+                                }
+                            }
+                            let endpoints = groups.map(|group|
+                                if use_last { group.last().unwrap() } else { &group[0] });
+                            let [a, b] = if reverse { [endpoints[1], endpoints[0]] } else { endpoints };
+                            bindings = bindings.add_var_equality(a, b)?;
+                            bindings = bindings.add_var_equality(a, a)?;
+                            bindings = bindings.add_var_equality(b, a)?;
+                            // Reusing the removed class's slot must not retarget an old alias.
+                            bindings = bindings.add_var_binding(VariableAtom::new("fresh"), expr!("Other"))?;
+                            assert_eq!(bindings.len(), vars.len() + 1);
+                            for var in &vars {
+                                assert_eq!(bindings.resolve(var), Some(expr!("Box" "Z")));
+                            }
+                            for merged in [Bindings::new().merge(&bindings), bindings.clone().merge(&Bindings::new())] {
+                                assert_eq!(merged.len(), 1);
+                                let copied = Bindings::try_from(merged).unwrap();
+                                for var in &vars {
+                                    assert_eq!(copied.resolve(var), Some(expr!("Box" "Z")));
+                                }
+                            }
+                            let last = vars.last().unwrap();
+                            let narrowed = bindings.narrow_vars(&HashSet::from([last]));
+                            assert_eq!(narrowed.len(), 1);
+                            assert_eq!(narrowed.resolve(last), Some(expr!("Box" "Z")));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bindings_merge_custom_matching() {
 
         /// Assigner matches the expression atoms in the following form (<variable> <value>...)
@@ -1751,7 +2031,7 @@ mod test {
             .add_var_equality(&VariableAtom::new("a"), &VariableAtom::new("b"))?;
         bindings.apply_and_retain(&mut atom, |_| false);
         assert!(bindings.is_empty());
-        assert_eq!(atom, expr!(a a));
+        assert!(atoms_are_equivalent(&atom, &expr!(a a)));
         Ok(())
     }
 
@@ -1774,6 +2054,52 @@ mod test {
         bindings.apply_and_retain(&mut atom, |v| *v == VariableAtom::new("retained"));
         assert_eq!(bindings, bind!{ retained: expr!(retained) });
         assert_eq!(atom, expr!((retained)));
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_retain_renames_removed_variable_in_retained_values() -> Result<(), &'static str> {
+        // `$n` leaves, but its group survives through `$b`, so the value of
+        // `$a` must not keep referring to it.
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("n"), &VariableAtom::new("b"))?
+            .add_var_binding(&VariableAtom::new("b"), sym!("Z"))?
+            .add_var_binding(&VariableAtom::new("a"), expr!(("plus" n "Z")))?;
+        bindings.apply_and_retain(&mut expr!(), |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("b"));
+        assert_eq!(bindings.resolve(&VariableAtom::new("a")), Some(expr!(("plus" "Z" "Z"))));
+        assert_eq!(bindings.resolve(&VariableAtom::new("b")), Some(sym!("Z")));
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_retain_replaces_every_variable_of_a_removed_group() -> Result<(), &'static str> {
+        // $n = $m = Z leaves the store. The variable removed last used to
+        // carry the value, so one of the two references kept a removed name.
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("n"), &VariableAtom::new("m"))?
+            .add_var_binding(&VariableAtom::new("n"), sym!("Z"))?
+            .add_var_binding(&VariableAtom::new("a"), expr!(("plus" n "Z")))?
+            .add_var_binding(&VariableAtom::new("c"), expr!(("plus" m "Z")))?;
+        bindings.apply_and_retain(&mut expr!(), |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("c"));
+        assert_eq!(bindings.resolve(&VariableAtom::new("a")), Some(expr!(("plus" "Z" "Z"))));
+        assert_eq!(bindings.resolve(&VariableAtom::new("c")), Some(expr!(("plus" "Z" "Z"))));
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_retain_keeps_references_to_a_removed_group_equal() -> Result<(), &'static str> {
+        // $n = $m has no value and leaves the store: the references to both
+        // must still name one variable.
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("n"), &VariableAtom::new("m"))?
+            .add_var_binding(&VariableAtom::new("a"), expr!(("f" n)))?
+            .add_var_binding(&VariableAtom::new("c"), expr!(("g" m)))?;
+        let mut atom = expr!(("h" n m));
+        bindings.apply_and_retain(&mut atom, |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("c"));
+        let argument = |atom: Atom, index: usize| TryInto::<&ExpressionAtom>::try_into(&atom).unwrap().children()[index].clone();
+        let shared = argument(bindings.resolve(&VariableAtom::new("a")).unwrap(), 1);
+        assert_eq!(argument(bindings.resolve(&VariableAtom::new("c")).unwrap(), 1), shared);
+        assert_eq!(atom, Atom::expr([sym!("h"), shared.clone(), shared]));
         Ok(())
     }
 
@@ -1837,5 +2163,110 @@ mod test {
             .add_var_binding(VariableAtom::new("b"), Atom::expr([Atom::sym("B"), Atom::var("z")]))?;
         assert_eq!(renamed, expected);
         Ok(())
+    }
+
+    fn evaluated(mut atom: Atom) -> Atom {
+        if let Atom::Expression(expr) = &mut atom {
+            expr.set_evaluated();
+        }
+        atom
+    }
+
+    fn child_is_evaluated(atom: &Atom, index: usize) -> bool {
+        match atom {
+            Atom::Expression(expr) => matches!(&expr.children()[index],
+                Atom::Expression(child) if child.is_evaluated()),
+            _ => panic!("expression expected: {}", atom),
+        }
+    }
+
+    #[test]
+    fn apply_bindings_unmarks_changed_subexpressions() {
+        let nested = evaluated(Atom::expr([Atom::sym("h"), evaluated(expr!("f" b))]));
+        let mut atom = evaluated(Atom::expr([Atom::sym("w"), nested,
+            evaluated(expr!("g" "C")), evaluated(expr!("f" c))]));
+        apply_bindings_to_atom_mut(&mut atom, &bind!{ b: expr!("B"), c: expr!("D") });
+        assert_eq!(atom, expr!("w" ("h" ("f" "B")) ("g" "C") ("f" "D")));
+        assert!(matches!(&atom, Atom::Expression(expr) if !expr.is_evaluated()));
+        assert!(!child_is_evaluated(&atom, 1));
+        if let Atom::Expression(expr) = &atom {
+            assert!(!child_is_evaluated(&expr.children()[1], 1));
+        }
+        assert!(child_is_evaluated(&atom, 2));
+        assert!(!child_is_evaluated(&atom, 3));
+    }
+
+    #[test]
+    fn apply_bindings_unmarks_changed_bound_value() -> Result<(), &'static str> {
+        let bindings = Bindings::new()
+            .add_var_binding(VariableAtom::new("a"), evaluated(expr!("f" b)))?
+            .add_var_binding(VariableAtom::new("b"), expr!("B"))?;
+        let mut atom = expr!("w" a);
+        apply_bindings_to_atom_mut(&mut atom, &bindings);
+        assert_eq!(atom, expr!("w" ("f" "B")));
+        assert!(!child_is_evaluated(&atom, 1));
+
+        let bindings = Bindings::new()
+            .add_var_binding(VariableAtom::new("a"), evaluated(expr!("g" "C")))?;
+        let mut atom = expr!("w" a);
+        apply_bindings_to_atom_mut(&mut atom, &bindings);
+        assert_eq!(atom, expr!("w" ("g" "C")));
+        assert!(child_is_evaluated(&atom, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_bindings_preserves_unresolved_expressions() {
+        for bindings in [Bindings::new(), bind!{ unrelated: expr!("B") }] {
+            let mut atom = evaluated(Atom::expr([Atom::sym("w"), evaluated(expr!("f" b))]));
+            apply_bindings_to_atom_mut(&mut atom, &bindings);
+            assert_eq!(atom, expr!("w" ("f" b)));
+            assert!(matches!(&atom, Atom::Expression(expr) if expr.is_evaluated()));
+            assert!(child_is_evaluated(&atom, 1));
+        }
+    }
+
+    #[test]
+    fn apply_bindings_unmarks_replaced_root() -> Result<(), &'static str> {
+        let bindings = Bindings::new()
+            .add_var_binding(VariableAtom::new("a"), evaluated(expr!("g" "C")))?;
+        let mut atom = expr!(a);
+        apply_bindings_to_atom_mut(&mut atom, &bindings);
+        assert_eq!(atom, expr!("g" "C"));
+        assert!(matches!(atom, Atom::Expression(expr) if !expr.is_evaluated()));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_invalidates_substituted_ancestors() -> Result<(), &'static str> {
+        let value = evaluated(Atom::expr([Atom::sym("w"), evaluated(expr!("f" b)),
+            evaluated(expr!("g" "C"))]));
+        let bindings = Bindings::new()
+            .add_var_binding(VariableAtom::new("a"), value)?
+            .add_var_equality(&VariableAtom::new("b"), &VariableAtom::new("c"))?
+            .add_var_binding(VariableAtom::new("c"), expr!("B"))?;
+        let atom = bindings.resolve(&VariableAtom::new("a")).unwrap();
+        assert_eq!(atom, expr!("w" ("f" "B") ("g" "C")));
+        assert!(matches!(&atom, Atom::Expression(expr) if !expr.is_evaluated()));
+        assert!(!child_is_evaluated(&atom, 1));
+        assert!(child_is_evaluated(&atom, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_bindings_handles_deep_expressions() {
+        let depth = 20_000;
+        let mut atom = expr!(a);
+        for _ in 0..depth {
+            atom = evaluated(Atom::expr([atom]));
+        }
+        apply_bindings_to_atom_mut(&mut atom, &bind!{ a: expr!("A") });
+        // Consume the chain iteratively so recursive drop is outside this test.
+        for _ in 0..depth {
+            let Atom::Expression(expr) = atom else { panic!("expression expected") };
+            assert!(!expr.is_evaluated());
+            atom = expr.into_children().pop().unwrap();
+        }
+        assert_eq!(atom, expr!("A"));
     }
 }

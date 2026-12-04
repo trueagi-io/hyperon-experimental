@@ -47,6 +47,7 @@ pub(crate) fn regex(regex: &str) -> Regex {
 }
 
 pub fn interpret(space: DynSpace, expr: &Atom, settings: PragmaSettings) -> Result<Vec<Atom>, String> {
+    let _type_search_scope = crate::metta::types::scoped_type_search_depth(settings.type_search_depth()?);
     let expr = Atom::expr([METTA_SYMBOL, expr.clone(), ATOM_TYPE_UNDEFINED, Atom::gnd(space.clone())]);
     let mut state = crate::metta::interpreter::interpret_init(space, &expr);
     
@@ -151,6 +152,63 @@ mod tests {
     use hyperon_atom::gnd::number::Number::Integer;
 
     #[test]
+    fn type_reflection_does_not_run_effectful_indices() {
+        let runner = Metta::new(Some(EnvBuilder::test_env()));
+        runner.run(SExprParser::new("
+            !(bind! &counter (new-state 0))
+            (= (effect-index) (let $u (change-state! &counter (+ (get-state &counter) 1)) 2))
+            (: Refl (-> (: $x Number) (Equal $x $x)))
+            (: typed (-> (Equal 2 2) Bool))
+        ")).unwrap();
+
+        assert_eq!(runner.run(SExprParser::new("!(get-type (typed (Refl (effect-index))))")),
+            Ok(vec![vec![]]));
+        assert_eq!(runner.run(SExprParser::new("!(get-type (Refl (effect-index)))")),
+            Ok(vec![vec![expr!("Equal" ("effect-index") ("effect-index"))]]));
+        assert_eq!(runner.run(SExprParser::new("!(get-state &counter)")),
+            Ok(vec![vec![Atom::gnd(Integer(0))]]));
+        assert_eq!(runner.run(SExprParser::new("!(effect-index) !(get-state &counter)")),
+            Ok(vec![vec![Atom::gnd(Integer(2))], vec![Atom::gnd(Integer(1))]]));
+    }
+
+    #[test]
+    fn type_search_limit_reaches_public_operations_and_goal_checks() {
+        let runner = Metta::new(Some(EnvBuilder::test_env()));
+        runner.run(SExprParser::new("(: a (F x)) (:< (F $x) (F (F $x))) (: f (-> (F (F x)) Ok)) (= (f $x) accepted) (: nested (F x)) (: tuple-head A) (: tuple-f (-> (A (F (F x))) Ok)) (= (tuple-f $x) tuple-accepted) !(pragma! max-type-depth 2)")).unwrap();
+        assert_eq!(runner.run(SExprParser::new("!(f a)")), Ok(vec![vec![sym!("accepted")]]));
+        assert_eq!(runner.run(SExprParser::new("!(tuple-f (tuple-head a))")), Ok(vec![vec![sym!("tuple-accepted")]]));
+        let expected = expr!("Error" "a" ("TypeSearchLimit" {Number::Integer(2)}));
+        assert_eq!(runner.run(SExprParser::new("!(get-type a)")), Ok(vec![vec![expected.clone()]]));
+        assert_eq!(runner.run(SExprParser::new("!(get-type-space &self a)")), Ok(vec![vec![expected.clone()]]));
+        let nested_expected = expr!("Error" "nested" ("TypeSearchLimit" {Number::Integer(2)}));
+        assert_eq!(runner.run(SExprParser::new("!(get-type (nested))")), Ok(vec![vec![nested_expected]]));
+        assert_eq!(runner.run(SExprParser::new("(: g (-> Missing Ok)) !(g a)")), Ok(vec![vec![expected]]));
+        assert_eq!(runner.run(SExprParser::new("!(+ 2 3)")), Ok(vec![vec![Atom::gnd(Number::Integer(5))]]));
+    }
+
+    #[test]
+    fn finite_type_query_limit_is_configurable_and_session_local() {
+        let first = Metta::new(Some(EnvBuilder::test_env()));
+        let second = Metta::new(Some(EnvBuilder::test_env()));
+        let declarations = "(: a A) (:< A B) (:< B C) (:< C A)";
+        first.run(SExprParser::new(declarations)).unwrap();
+        second.run(SExprParser::new(declarations)).unwrap();
+        first.run(SExprParser::new("!(pragma! max-type-depth 1)")).unwrap();
+        assert_eq!(first.run(SExprParser::new("!(get-type a)")),
+            Ok(vec![vec![expr!("Error" "a" ("TypeSearchLimit" {Number::Integer(1)}))]]));
+        for runner in [&first, &second] {
+            if std::ptr::eq(runner, &first) {
+                runner.run(SExprParser::new("!(pragma! max-type-depth 2)")).unwrap();
+            }
+            let rows = runner.run(SExprParser::new("!(get-type a)")).unwrap();
+            hyperon_common::assert_eq_no_order!(rows[0], vec![sym!("A"), sym!("B"), sym!("C")]);
+        }
+        let rows = first.run(SExprParser::new("!(pragma! max-type-depth invalid)")).unwrap();
+        assert_eq!(rows[0][0].to_string(), "(Error (pragma! max-type-depth invalid) UnsignedIntegerIsExpected)");
+        assert_eq!(first.settings().get_string("max-type-depth"), Some("2".into()));
+    }
+
+    #[test]
     fn metta_switch() {
         let result = run_program("!(switch (A $b) ( (($a B) ($b $a)) ((B C) (C B)) ))");
         assert_eq!(result, Ok(vec![vec![expr!("B" "A")]]));
@@ -168,6 +226,77 @@ mod tests {
         assert_eq!(result, Ok(vec![vec![expr!({Bool(false)})]]));
         let result = run_program("!(is-function %Undefined%)");
         assert_eq!(result, Ok(vec![vec![expr!({Bool(false)})]]));
+    }
+
+    #[test]
+    fn metta_undefined_inside_argument_type() {
+        let program = "
+            (: app (-> (-> Number Number) Number Number))
+            (= (app $f $x) ($f $x))
+            (: idu (-> %Undefined% %Undefined%))
+            (= (idu $x) $x)
+            (: nameless (-> Atom Atom))
+            (= (nameless $x) $x)
+            (: List (-> Type Type))
+            (: x (List %Undefined%))
+            (: g (-> (List String) Number))
+            (= (g $l) 1)
+            !(app idu 1)
+            !(g x)
+            !(app nameless 1)
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!({Number::Integer(1)})],
+            vec![expr!({Number::Integer(1)})],
+            vec![expr!("Error" ("app" "nameless" {Number::Integer(1)}) ("BadArgType" {Number::Integer(1)} ("->" "Number" "Number") ("->" "Atom" "Atom")))],
+        ]));
+    }
+
+    #[test]
+    fn metta_match_types_undefined_inside_type() {
+        let program = "
+            (: List (-> Type Type))
+            (: Pair (-> Type Type Type))
+            !(match-types (List %Undefined%) (List String) yes no)
+            !(match-types (List String) (List %Undefined%) yes no)
+            !(match-types (-> %Undefined% %Undefined%) (-> Number Number) yes no)
+            !(match-types (-> Atom Atom) (-> Number Number) yes no)
+            !(match-types (Pair %Undefined% Number) (Pair $a $a) (yes $a) no)
+            !(match-types (Pair $a $a) (Pair Number %Undefined%) (yes $a) no)
+            !(match-types (Pair $a $a) (Pair Number String) (yes $a) no)
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!("yes")],
+            vec![expr!("yes")],
+            vec![expr!("yes")],
+            vec![expr!("no")],
+            vec![expr!("yes" "Number")],
+            vec![expr!("yes" "Number")],
+            vec![expr!("no")],
+        ]));
+    }
+
+    #[test]
+    fn metta_undefined_errors_preserve_unresolved_type_variables() {
+        let result = run_program("
+            (: x (List %Undefined%))
+            (: same2 (-> $a $a Number)) (= (same2 $u $v) 1)
+            (: bad-id (-> $a $a)) (= (bad-id $v) 42)
+            !(collapse (same2 x 42))
+            !(collapse (bad-id x))
+        ").unwrap();
+        let expected = vec![
+            expr!(("Error" ("same2" "x" {Integer(42)})
+                ("BadArgType" {Integer(2)} ("List" element) "Number"))),
+            expr!(("Error" {Integer(42)} ("BadType" ("List" element) "Number"))),
+        ];
+        assert_eq!(result.len(), expected.len());
+        for (answers, expected) in result.iter().zip(expected) {
+            assert_eq!(answers.len(), 1);
+            let expected = Atom::expr([expected]);
+            assert!(hyperon_atom::matcher::atoms_are_equivalent(&answers[0], &expected),
+                "unexpected error: {}", answers[0]);
+        }
     }
 
     #[test]
@@ -342,6 +471,21 @@ mod tests {
         assert_eq!(result, Ok(vec![vec![expr!("P" "B" "A")]]));
         let result = run_program("!(let* ( ((P $a) (P A)) ((P B) (P C)) ) (P $b $a))");
         assert_eq!(result, Ok(vec![vec![]]));
+    }
+
+    #[test]
+    fn metta_let_evaluates_value_changed_by_later_binding() {
+        let result = run_program(r#"
+            !(assertEqual (let $a (+ $b 1) (let $b 1 $a)) 2)
+            !(assertEqual (let* (($a (+ $b 1)) ($b 1)) $a) 2)
+            !(assertEqual (let $a (+ $b 1) (let $b 1 (+ $a 10))) 12)
+            !(assertEqual (let $a (+ $b 1) (let $b 1 (if (== $a 2) yes no))) yes)
+            !(assertEqual (let $a (+ $b 1) (let $b 1 (pair $a))) (pair 2))
+            !(assertEqualToResult (let $a (+ $b 1) (let $b (superpose (1 1 2)) (pair $a))) ((pair 2) (pair 2) (pair 3)))
+            !(assertEqual (let $a (quote (+ $b 1)) (let $b 1 $a)) (quote (+ 1 1)))
+            !(assertEqual (let* (($a (+ $b 1)) ($b "s")) $a) (Error (+ "s" 1) (BadArgType 1 Number String)))
+        "#);
+        assert_eq!(result, Ok(vec![vec![UNIT_ATOM]; 8]));
     }
 
     #[test]
