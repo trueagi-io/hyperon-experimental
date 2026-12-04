@@ -249,13 +249,22 @@ Input:
 Output:
 - [(Atom, Bindings)]
 
+if $atom is a variable which has a value in $bindings:
+    # the value stands in its place, as if it were written there
+    $atom = <the value of $atom in $bindings, as it was assigned>
+if $atom is an expression whose head is a variable with the value Error in $bindings:
+    $atom = <$atom with Error as its head>
 $metatype =  <meta-type of the $atom>
 if $atom == Empty or $atom ~ (Error ...):
     return [($atom, $bindings)]
 elif $type == Atom or $type == $metatype or $metatype == Variable:
     return [($atom, $bindings)]
 elif $metatype == Expression and <$atom is evaluated already>:
-    return [($atom, $bindings)]
+    # it is not evaluated again, but a demand still applies to it
+    $demand = <the value of $type in $bindings if $type is a variable which has one, else $type>
+    if $demand in [%Undefined%, Atom, Expression]:
+        return [($atom, $bindings)]
+    return type_cast($atom, $bindings, $demand, $space)
 elif $metatype == Symbol or $metatype == Grounded or $atom == ():
     return type_cast($atom, $bindings, $type, $space)
 else:
@@ -284,7 +293,9 @@ Input:
 Output:
 - [(Atom, Bindings)]
 
-$types = <list of the types of the $atom from the $space>
+$types = <list of the valid types of the $atom from the $space>
+if $types == [] and <the $atom has typings which are errors>:
+    return [($e, $bindings) for $e in <the errors of those typings>]
 $no_match = []
 for $t in $types:
     $matches = match_types($t, $type, $bindings):
@@ -361,6 +372,10 @@ for $f in <items from $actual_types which are valid function types>:
             if $ret_type == Expression:
                 # it is to prevent Expression working like Atom return type
                 $ret_type = %Undefined%
+            elif $ret_type == %Undefined%:
+                # The declaration says nothing about the result, so the type
+                # expected of the call applies to it
+                $ret_type = $type
             $result = []
             for $b in $succs:
                 for ($a, $b) in interpret_function($atom, $f, $type, $space, $b):

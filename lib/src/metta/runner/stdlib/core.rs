@@ -491,6 +491,102 @@ mod tests {
     }
 
     #[test]
+    fn undefined_result_keeps_the_expected_type() {
+        // %Undefined% says nothing about a result, so a value computed by let
+        // or car-atom is checked as one computed by an undeclared function.
+        let program = r#"
+            (= (get-s) "s")
+            !(collapse (+ 1 (get-s)))
+            !(collapse (+ 1 (let $v (get-s) $v)))
+            !(collapse (+ 1 (car-atom ("s"))))
+            !(collapse (/ 1 (car-atom ("s"))))
+        "#;
+        let results = run_program(program).unwrap();
+        assert_eq!(results.len(), 4);
+        for result in &results {
+            let Atom::Expression(answers) = &result[0] else { panic!("a collapsed tuple") };
+            assert_eq!(answers.children().len(), 1);
+            assert!(atom_is_error(&answers.children()[0]), "{}", answers);
+        }
+        // A symbol of unknown type still reaches the operation, which decides
+        // what a symbolic operand means.
+        assert_eq!(run_program("!(/ (let $v a $v) 1)"), run_program("!(/ a 1)"));
+    }
+
+    #[test]
+    fn undefined_result_is_checked_by_its_value() {
+        // chain puts only its own variable into its template, so a result can
+        // be a variable which has a value. It answers as that value written in
+        // its place: checked, and evaluated unless it was evaluated already.
+        let run = |body: &str| run_program(&format!("(: A Type) (: a A) {body}"));
+        assert_eq!(run("(: g (-> Number)) (= (g) (chain (unify $y 42 ok no) $_ $y)) !(g)"),
+            Ok(vec![vec![expr!({Number::Integer(42)})]]));
+        let expected = run("(: g (-> Symbol)) (= (g) 42) !(g)");
+        assert!(matches!(&expected, Ok(r) if atom_is_error(&r[0][0])), "{:?}", expected);
+        assert_eq!(run("(: g (-> Symbol)) (= (g) (chain (unify $y 42 ok no) $_ $y)) !(g)"), expected);
+        // A reducible value is evaluated, as written.
+        let bound = run("(= (foo) 5) (= (g) (chain (unify $y (foo) ok no) $_ $y)) !(g)");
+        assert_eq!(bound, run("(= (foo) 5) (= (g) (foo)) !(g)"));
+        assert_eq!(bound, Ok(vec![vec![expr!({Number::Integer(5)})]]));
+        assert_eq!(run("(= (foo) 5) (= (g) (chain (unify $y (foo) ok no) $_ $y)) !(let $v (g) (metta $v %Undefined% &self))"),
+            Ok(vec![vec![expr!({Number::Integer(5)})]]));
+        // An evaluated value is not evaluated again when a variable inside it
+        // has a value later, as it is not when written.
+        let saved = "!(let $v (f $x) (let $_ (add-atom &self (= (f 42) changed)) (chain (unify $keep $v yes no) $_1 (chain (unify $x 42 yes no) $_2 (metta READ %Undefined% &self)))))";
+        assert_eq!(run(&saved.replace("READ", "$keep")), run(&saved.replace("READ", "$v")));
+        assert_eq!(run(&saved.replace("READ", "$keep")), Ok(vec![vec![expr!("f" {Number::Integer(42)})]]));
+        // An error is an answer as it is, also one whose head is a variable
+        // standing for Error, and its payload is not evaluated.
+        assert_eq!(run("(: g (-> Number)) (= (g) (chain (unify $y (Error x bad) ok no) $_ $y)) !(g)"),
+            Ok(vec![vec![expr!("Error" "x" "bad")]]));
+        let error = Ok(vec![vec![expr!("Error" ("effect") "Code" "why")]]);
+        assert_eq!(run("(= (effect) done) (: g (-> Number)) (= (g) (chain (unify $out ($h (effect) Code why) ok no) $_0 (chain (unify $h Error ok no) $_1 $out))) !(g)"),
+            error);
+        assert_eq!(run("(= (effect) done) !(chain (unify $h Error ok no) $_1 (metta ($h (effect) Code why) %Undefined% &self))"),
+            error);
+    }
+
+    #[test]
+    fn evaluated_result_is_checked_at_the_demand() {
+        // An evaluated expression is not evaluated again, but it meets a
+        // demand as any other value does.
+        let types = "(: A Type) (: a A) (: Box (-> $t Type)) (: box (-> $t (Box $t)))";
+        let run = |body: &str| run_program(&format!("{types} {body}"));
+        let expected = run("(: g (-> Number)) (= (g) (box 42)) !(g)");
+        assert!(matches!(&expected, Ok(r) if atom_is_error(&r[0][0])), "{:?}", expected);
+        assert_eq!(run("(: g (-> Number)) (= (g) (case (box 42) (($v $v)))) !(g)"), expected);
+        // A type variable without a value takes the expression's type.
+        let same = "(: same (-> $t $t $t)) (= (same $x $y) $x)";
+        let expected = run(&format!("{same} !(same (let $v (box 42) $v) (let $w (box a) $w))"));
+        assert!(matches!(&expected, Ok(r) if atom_is_error(&r[0][0])), "{:?}", expected);
+        assert_eq!(run(&format!("{same} !(same (case (box 42) (($v $v))) (case (box a) (($w $w))))")), expected);
+        assert_eq!(run("!(let $v (box 42) (chain (metta $v $t &self) $_ $t))"),
+            Ok(vec![vec![expr!("Box" "Number")]]));
+        // A type variable whose value is %Undefined% or a meta-type demands
+        // that, as written.
+        assert_eq!(run("!(let $v (f a) (let $_ (add-atom &self (: f (-> Number Number))) (chain (unify $t %Undefined% ok no) $ignored (metta $v $t &self))))"),
+            Ok(vec![vec![expr!("f" "a")]]));
+        assert_eq!(run("(: h (-> Number T)) !(let $v (h 7) (chain (unify $t Expression ok no) $_ (metta $v $t &self)))"),
+            Ok(vec![vec![expr!("h" {Number::Integer(7)})]]));
+        // An expression whose every typing is an error answers with those
+        // errors, as its evaluation does.
+        let evaluated = run("!(let $v (f a) (let $_ (add-atom &self (: f (-> Number Number))) (metta $v Number &self)))");
+        assert_eq!(evaluated, run("!(let $_ (add-atom &self (: f (-> Number Number))) (metta (f a) Number &self))"));
+        assert!(matches!(&evaluated, Ok(r) if r[0].len() == 1 && atom_is_error(&r[0][0])), "{:?}", evaluated);
+    }
+
+    #[test]
+    fn declared_expression_result_still_evaluates_its_body() {
+        let program = "
+            (: as-expression (-> Expression))
+            (= (as-expression) (calculate-expression))
+            (= (calculate-expression) (completed))
+            !(metta (as-expression) $type &self)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![Atom::expr([sym!("completed")])]]));
+    }
+
+    #[test]
     fn let_op_variables_visibility_pr262() {
         let program = "
             ;; Knowledge

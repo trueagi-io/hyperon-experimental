@@ -1013,6 +1013,26 @@ fn function_atom(atom: Atom) -> Atom {
     Atom::expr([FUNCTION_SYMBOL, atom])
 }
 
+/// The atom as the interpreter takes it, read through the bindings: a
+/// variable which has a value is that value, as it was assigned, and an
+/// expression whose head is a variable with the value Error is that error,
+/// with its other children and its evaluated mark kept, so its payload is
+/// not evaluated.
+fn read_through_bindings(atom: Atom, bindings: &Bindings) -> Atom {
+    let mut atom = match &atom {
+        Atom::Variable(var) => bindings.value(var).cloned().unwrap_or(atom),
+        _ => atom,
+    };
+    if let Atom::Expression(expr) = &mut atom {
+        let error_head = matches!(expr.children().first(),
+            Some(Atom::Variable(head)) if bindings.value(head) == Some(&ERROR_SYMBOL));
+        if error_head {
+            expr.children_mut()[0] = ERROR_SYMBOL;
+        }
+    }
+    atom
+}
+
 fn metta_impl(args: Atom, bindings: Bindings) -> MettaResult {
     let (atom, typ, space) = match_atom!{
         args ~ [atom, typ, space]
@@ -1022,6 +1042,14 @@ fn metta_impl(args: Atom, bindings: Bindings) -> MettaResult {
             return once((return_atom(error_msg(call_native!(metta_impl, args), error)), bindings));
         }
     };
+    // A variable which has a value stands for it as if the value were
+    // written in its place: the value is evaluated, unless it was evaluated
+    // already, and checked at the demand, and the variables inside it keep
+    // their own values. Empty and an error are answers as they are.
+    let atom = read_through_bindings(atom, &bindings);
+    if atom == EMPTY_SYMBOL || atom_is_error(&atom) {
+        return once((return_atom(atom), bindings));
+    }
 
     match &atom {
         _ if typ == ATOM_TYPE_ATOM => once((return_atom(atom), bindings)),
@@ -1031,7 +1059,22 @@ fn metta_impl(args: Atom, bindings: Bindings) -> MettaResult {
         Atom::Grounded(_) if typ == ATOM_TYPE_GROUNDED => once((return_atom(atom), bindings)),
         Atom::Grounded(_) =>  type_cast(space, atom, typ, bindings),
         Atom::Expression(_) if typ == ATOM_TYPE_EXPRESSION => once((return_atom(atom), bindings)),
-        Atom::Expression(e) if e.is_evaluated() => once((return_atom(atom), bindings)),
+        // An evaluated expression is not evaluated again, but a demand still
+        // applies to it, as to any other value. A type variable demands the
+        // type which is its value; one without a value takes the type of the
+        // expression, as it does from an expression evaluated here.
+        Atom::Expression(e) if e.is_evaluated() => {
+            let demand = match &typ {
+                Atom::Variable(var) => bindings.value(var).cloned().unwrap_or(typ),
+                _ => typ,
+            };
+            if demand == ATOM_TYPE_UNDEFINED || demand == ATOM_TYPE_ATOM
+                    || demand == ATOM_TYPE_EXPRESSION {
+                once((return_atom(atom), bindings))
+            } else {
+                type_cast(space, atom, demand, bindings)
+            }
+        },
         Atom::Expression(_) => {
             let var = Atom::Variable(VariableAtom::new("x").make_unique());
             let res = Atom::Variable(VariableAtom::new("res").make_unique());
@@ -1058,11 +1101,13 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
     let types = iter_atom_types(space, &atom);
 
     let mut errors = Vec::new();
+    let mut invalid = Vec::new();
     for actual_type in types {
         if actual_type.is_search_limit() {
             return once((return_atom(actual_type.into_error_unchecked()), bindings));
         }
         if !actual_type.is_valid() {
+            invalid.extend(actual_type.into_error());
             continue;
         }
         let actual_type = actual_type.into_atom();
@@ -1071,6 +1116,12 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
             Ok(it) => return Box::new(it.map(move |b| (return_atom(atom.clone()), b))),
             Err(_) => errors.push(actual_type),
         }
+    }
+
+    // An atom whose every typing is an error answers with those errors, as
+    // its evaluation does.
+    if errors.is_empty() && !invalid.is_empty() {
+        return Box::new(invalid.into_iter().map(move |err| (return_atom(err), bindings.clone())));
     }
 
     Box::new(errors.into_iter().map(move |actual_type| {
@@ -1179,6 +1230,10 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                             // as is.
                             if ret_type == ATOM_TYPE_EXPRESSION {
                                 ret_type = ATOM_TYPE_UNDEFINED;
+                            } else if ret_type == ATOM_TYPE_UNDEFINED {
+                                // %Undefined% says nothing about the result,
+                                // so the caller's expected type still applies.
+                                ret_type = expr_typ.clone();
                             }
                             let reduced = Atom::Variable(VariableAtom::new("reduced").make_unique());
                             let result = Atom::Variable(VariableAtom::new("result").make_unique());

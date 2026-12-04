@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(run_program(&format!("!(assertEqual (let $div (/ 5.0 0.0) (isinf-math $div)) True)")), Ok(vec![vec![UNIT_ATOM]]));
         let invalid_operands = r#"
             !(assertEqualToResult (/ a 1) ((/ a 1)))
-            !(assertEqualToResult (/ 1 (car-atom ("s"))) ((/ 1 "s")))
+            !(assertEqualToResult (/ 1 (car-atom ("s"))) ((Error "s" (BadType Number String))))
         "#;
         assert_eq!(run_program(invalid_operands),
             Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM]]));
