@@ -65,6 +65,7 @@ macro_rules! bind_set {
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use hyperon_common::CachingMapper;
 use hyperon_common::reformove::RefOrMove;
 use hyperon_common::holeyvec::HoleyVec;
 
@@ -688,6 +689,34 @@ impl Bindings {
             })
             .collect::<Vec<(VariableAtom, Atom)>>()
             .into()
+    }
+
+    /// Give the selected variables fresh identities, preserving binding classes
+    /// and references to them. Unlike `rename_vars`, this cannot merge variables
+    /// or change the form of a binding.
+    pub fn freshen_vars(&mut self, select: impl Fn(&VariableAtom) -> bool) {
+        let mut fresh = CachingMapper::new(|var: &VariableAtom| var.clone().make_unique());
+        for binding in &mut self.bindings {
+            if select(&binding.var) {
+                binding.var = fresh.replace(&binding.var);
+            }
+            if let Some(atom) = &mut binding.atom {
+                // Avoid copying shared expressions that have no selected variables.
+                if atom.iter().filter_type::<&VariableAtom>().any(&select) {
+                    for var in atom.iter_mut().filter_type::<&mut VariableAtom>() {
+                        if select(var) {
+                            *var = fresh.replace(var);
+                        }
+                    }
+                }
+            }
+        }
+        let keys: smallvec::SmallVec<[VariableAtom; 4]> =
+            self.binding_by_var.keys().filter(|var| select(var)).cloned().collect();
+        for var in keys {
+            let id = self.binding_by_var.remove(&var).unwrap();
+            self.binding_by_var.insert(fresh.replace(&var), id);
+        }
     }
 
     pub fn apply_and_retain<F>(&mut self, atom: &mut Atom, f: F) where F: Fn(&VariableAtom) -> bool {
