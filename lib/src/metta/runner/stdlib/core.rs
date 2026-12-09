@@ -374,6 +374,21 @@ mod tests {
     use std::convert::TryFrom;
 
     #[test]
+    fn identical_types_match_with_a_space_inside() {
+        // An empty space matches no atom, itself included, but the type
+        // (T &types) is still identical to itself.
+        let program = "
+            !(bind! &types (new-space))
+            (: T (-> SpaceType Type))
+            (: item (T &types))
+            (: g (-> (T &types) R))
+            !(get-type (g item))
+            !(metta item (T &types) &self)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM], vec![sym!("R")], vec![sym!("item")]]));
+    }
+
+    #[test]
     fn metta_superpose() {
         assert_eq_metta_results!(run_program("!(superpose (red yellow green))"),
             Ok(vec![vec![expr!("red"), expr!("yellow"), expr!("green")]]));

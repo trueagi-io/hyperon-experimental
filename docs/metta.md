@@ -310,6 +310,11 @@ if $type1 == %Undefined% or $type1 == Atom
     or $type2 == %Undefined% or $type2 == Atom:
         return [$bindings]
 
+# a type matches an identical type, even if custom matching of an atom
+# inside it would refuse that atom
+if $type1 == $type2:
+    return [$bindings]
+
 return match_atoms($type1, $type2)
 ```
 
