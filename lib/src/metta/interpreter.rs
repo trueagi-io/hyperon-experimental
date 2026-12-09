@@ -1051,10 +1051,13 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
 }
 
 fn match_types(type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
+    // A type matches an identical type, even one containing a grounded atom
+    // whose custom matching refuses itself, such as an empty space.
     if *type1 == ATOM_TYPE_UNDEFINED
         || *type2 == ATOM_TYPE_UNDEFINED
         || *type1 == ATOM_TYPE_ATOM
-        || *type2 == ATOM_TYPE_ATOM {
+        || *type2 == ATOM_TYPE_ATOM
+        || type1 == type2 {
         Ok(once(bindings))
     } else {
         let bindings_copy = bindings.clone();
