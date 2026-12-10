@@ -569,4 +569,103 @@ mod tests {
         let val = SealedOp{}.execute(&mut vec![expr!(x z), expr!("="(y z))]);
         assert!(atoms_are_equivalent(&val.unwrap()[0], &expr!("="(y z))));
     }
+    const ACCEPTING_SPACE: &str = "
+        !(bind! &accept (new-space))
+        !(add-atom &accept AType)
+        !(add-atom &accept BType)
+        (: T (-> Atom Type))
+    ";
+
+    #[test]
+    fn type_variable_keeps_its_value_for_arguments() {
+        // (T &accept) matches both (T AType) and (T BType), which do not
+        // match each other. x-a sets $t to (T AType), and x-acc matches that
+        // value without replacing it, so x-b does not fit; get-type agrees.
+        let program = format!("{}{}", ACCEPTING_SPACE, "
+            (: x-acc (T &accept))
+            (: x-a (T AType))
+            (: x-b (T BType))
+            (: f (-> $t $t $t R))
+            (= (f $x $y $z) ok)
+            !(get-type (f x-acc x-a x-b))
+            !(get-type (f x-a x-acc x-b))
+            !(f x-a x-acc x-b)
+        ");
+        let results = run_program(&program).unwrap();
+        assert_eq!(results[3], vec![sym!("R")]);
+        assert_eq!(results[4], vec![]);
+        assert_eq!(results[5], vec![expr!("Error" ("f" "x-a" "x-acc" "x-b") ("BadArgType" {Number::Integer(3)} ("T" "AType") ("T" "BType")))]);
+    }
+
+    #[test]
+    fn type_variable_keeps_its_value_for_a_result() {
+        // Checking the call sets $out to the expected (T AType). The operator
+        // f-acc's (T &accept) matches it without replacing it, so the result
+        // of type (T BType) is checked against (T AType).
+        let program = format!("{}{}", ACCEPTING_SPACE, "
+            (: item-b (T BType))
+            (: f-acc (-> (T &accept)))
+            (= (f-acc) item-b)
+            (: (get-fn) (-> $out))
+            (= (get-fn) f-acc)
+            !(metta ((get-fn)) (T AType) &self)
+        ");
+        assert_eq!(run_program(&program).unwrap()[3],
+            vec![expr!("Error" "item-b" ("BadType" ("T" "AType") ("T" "BType")))]);
+    }
+
+    #[test]
+    fn type_variable_with_a_wildcard_value_accepts_any_type() {
+        // $t stands for Atom or %Undefined%, which match any type.
+        let program = "
+            (: Box (-> Type Type))
+            (: ba (Box Atom))
+            (: bu (Box %Undefined%))
+            (: n Number)
+            (: hb (-> (Box $t) $t R))
+            (= (hb $b $x) (got $x))
+            !(get-type (hb ba n))
+            !(hb ba n)
+            !(get-type (hb bu n))
+            !(hb bu n)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("R")], vec![expr!("got" "n")],
+            vec![sym!("R")], vec![expr!("got" "n")]]));
+    }
+
+    #[test]
+    fn type_variable_keeps_an_identical_value() {
+        // $t stands for (T &empty), which is identical to the next argument's
+        // type though the empty space refuses even itself.
+        let program = "
+            !(bind! &empty (new-space))
+            (: T (-> Atom Type))
+            (: e (T &empty))
+            (: f (-> $t $t R))
+            (= (f $x $y) ok)
+            (: id (-> $t $t))
+            (= (id $x) $x)
+            !(get-type (f e e))
+            !(f e e)
+            !(id e)
+        ";
+        let results = run_program(program).unwrap();
+        assert_eq!(results[1..3], [vec![sym!("R")], vec![sym!("ok")]]);
+        assert!(!results[3].is_empty() && results[3].iter().all(|answer| *answer == sym!("e")));
+    }
+
+    #[test]
+    fn type_variable_with_a_wildcard_value_does_not_take_an_ill_typed_argument() {
+        // $t stands for Atom, which fits any argument which has a type. An
+        // argument is evaluated here, so its own type error stands.
+        let program = "
+            (: Box (-> Type Type))
+            (: ba (Box Atom))
+            (: bad (-> String Number))
+            (: hb (-> (Box $t) $t R))
+            (= (hb $b $x) (got $x))
+            !(get-type (hb ba (bad 1)))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![]]));
+    }
 }

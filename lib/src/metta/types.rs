@@ -77,14 +77,22 @@ fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expect
 
     match (actual, meta, expected) {
         ([actual, actual_tail @ ..], [meta, meta_tail @ ..], [expected, expected_tail @ ..]) => {
+            // A type variable which has a value stands for it: the argument's
+            // type is compared with that value, which the variable keeps. A
+            // value Atom or %Undefined% fits an argument which has a type, but
+            // not an ill-typed one, which is evaluated.
+            let expected_now = type_under_bindings(expected, &bindings);
+            let wildcard_value = (*expected_now == ATOM_TYPE_UNDEFINED || *expected_now == ATOM_TYPE_ATOM)
+                && actual.iter().any(AtomType::is_valid);
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
-                || meta.contains(expected);
+                || meta.contains(expected)
+                || wildcard_value;
             let matches: &mut dyn Iterator<Item=Bindings> = if undefined_or_meta {
                 &mut std::iter::once(bindings)
             } else {
                 &mut actual.into_iter()
-                    .flat_map(|typ| match_reducted_types(typ.as_atom(), expected))
+                    .flat_map(|typ| match_reducted_types(&type_under_bindings(typ.as_atom(), &bindings), &expected_now))
                     .flat_map(|b| b.merge(&bindings))
             };
             let mut matches = matches.peekable();
@@ -544,6 +552,16 @@ impl Grounded for UndefinedTypeMatch {
 impl CustomMatch for UndefinedTypeMatch {
     fn match_(&self, _other: &Atom) -> matcher::MatchResultIter {
         Box::new(std::iter::once(hyperon_atom::matcher::Bindings::new()))
+    }
+}
+
+/// The type with each of its variables which has a value in `bindings`
+/// replaced by it: a type variable which has a value stands for it.
+pub(crate) fn type_under_bindings<'a>(typ: &'a Atom, bindings: &Bindings) -> std::borrow::Cow<'a, Atom> {
+    if bindings.is_empty() || !typ.iter().any(|atom| matches!(atom, Atom::Variable(_))) {
+        std::borrow::Cow::Borrowed(typ)
+    } else {
+        std::borrow::Cow::Owned(apply_bindings_to_atom_move(typ.clone(), bindings))
     }
 }
 

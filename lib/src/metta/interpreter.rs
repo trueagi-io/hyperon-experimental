@@ -1051,6 +1051,10 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
 }
 
 fn match_types(type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
+    // A type variable which has a value stands for it: each type is compared
+    // with that value, which the variable keeps.
+    let type1 = type_under_bindings(type1, &bindings);
+    let type2 = type_under_bindings(type2, &bindings);
     // A type matches an identical type, even one containing a grounded atom
     // whose custom matching refuses itself, such as an empty space.
     if *type1 == ATOM_TYPE_UNDEFINED
@@ -1061,7 +1065,7 @@ fn match_types(type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchRe
         Ok(once(bindings))
     } else {
         let bindings_copy = bindings.clone();
-        let mut result = match_atoms(type1, type2)
+        let mut result = match_atoms(&type1, &type2)
             .flat_map(move |b| b.merge(&bindings).into_iter())
             .peekable();
         if result.peek().is_none() {
