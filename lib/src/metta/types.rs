@@ -77,14 +77,35 @@ fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expect
 
     match (actual, meta, expected) {
         ([actual, actual_tail @ ..], [meta, meta_tail @ ..], [expected, expected_tail @ ..]) => {
+            // A type variable which has a value stands for it: the argument's
+            // type is compared with that value, which the variable keeps. A
+            // value Atom or %Undefined% fits an argument which has a type, but
+            // not an ill-typed one, which is evaluated.
+            let expected_now = type_under_bindings(expected, &bindings);
+            let wildcard_value = (*expected_now == ATOM_TYPE_UNDEFINED || *expected_now == ATOM_TYPE_ATOM)
+                && actual.iter().any(AtomType::is_valid);
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
-                || meta.contains(expected);
+                || meta.contains(expected)
+                || wildcard_value;
+            // An argument of type Atom fits a parameter type which is known,
+            // as in match_types, but not a narrower meta-type, whose kind the
+            // argument's type does not tell. A parameter type which is still
+            // a variable takes Atom as its value by matching.
+            let fits_atom = !matches!(&*expected_now, Atom::Variable(_))
+                && ![ATOM_TYPE_SYMBOL, ATOM_TYPE_VARIABLE, ATOM_TYPE_EXPRESSION, ATOM_TYPE_GROUNDED].contains(&*expected_now);
             let matches: &mut dyn Iterator<Item=Bindings> = if undefined_or_meta {
                 &mut std::iter::once(bindings)
             } else {
                 &mut actual.into_iter()
-                    .flat_map(|typ| match_reducted_types(typ.as_atom(), expected))
+                    .flat_map(|typ| -> matcher::MatchResultIter {
+                        let actual_now = type_under_bindings(typ.as_atom(), &bindings);
+                        if fits_atom && *actual_now == ATOM_TYPE_ATOM {
+                            Box::new(std::iter::once(Bindings::new()))
+                        } else {
+                            match_reducted_types(&actual_now, &expected_now)
+                        }
+                    })
                     .flat_map(|b| b.merge(&bindings))
             };
             let mut matches = matches.peekable();
@@ -547,6 +568,16 @@ impl CustomMatch for UndefinedTypeMatch {
     }
 }
 
+/// The type with each of its variables which has a value in `bindings`
+/// replaced by it: a type variable which has a value stands for it.
+pub(crate) fn type_under_bindings<'a>(typ: &'a Atom, bindings: &Bindings) -> std::borrow::Cow<'a, Atom> {
+    if bindings.is_empty() || !typ.iter().any(|atom| matches!(atom, Atom::Variable(_))) {
+        std::borrow::Cow::Borrowed(typ)
+    } else {
+        std::borrow::Cow::Owned(apply_bindings_to_atom_move(typ.clone(), bindings))
+    }
+}
+
 /// Matches two types and returns an iterator over resulting bindings.
 ///
 /// # Examples
@@ -561,6 +592,11 @@ impl CustomMatch for UndefinedTypeMatch {
 /// assert_eq!(bindings, vec![ bind!{ t: expr!("A") } ]);
 /// ```
 pub fn match_reducted_types(left: &Atom, right: &Atom) -> matcher::MatchResultIter {
+    // A type matches an identical type, even one containing a grounded atom
+    // whose custom matching refuses itself, such as an empty space.
+    if left == right {
+        return Box::new(std::iter::once(matcher::Bindings::new()));
+    }
     let left = replace_undefined_types(left);
     let right = replace_undefined_types(right);
     matcher::match_atoms(&left, &right)
@@ -1089,6 +1125,27 @@ mod tests {
             (: b B)
         ");
         assert_eq!(get_atom_types(&space, &atom("(a b)")), vec![typ_err!((-> C D), (Error (a b) (BadArgType 1 C B)))]);
+    }
+
+    #[test]
+    fn get_atom_types_function_call_argument_of_type_atom() {
+        // An argument of type Atom fits a parameter type which is known, but
+        // not a narrower meta-type, as when the call is interpreted. A
+        // parameter type which is a variable takes Atom as its value.
+        let space = metta_space("
+            (: a Atom)
+            (: f (-> Number R))
+            (: Box (-> Type Type))
+            (: box-number (Box Number))
+            (: g (-> (Box $t) $t R))
+            (: id (-> $t $t))
+            (: wrap (-> $t (Box $t)))
+            (: gnd (-> Grounded R))
+        ");
+        assert_eq!(get_atom_types(&space, &atom("(f a)")), vec![typ_app!(R)]);
+        assert_eq!(get_atom_types(&space, &atom("(g box-number a)")), vec![typ_app!(R)]);
+        assert_eq!(get_atom_types(&space, &atom("(wrap a)")), vec![typ_app!((Box Atom))]);
+        assert!(get_atom_types(&space, &atom("(gnd (id a))")).iter().all(AtomType::is_error));
     }
 
     #[test]
