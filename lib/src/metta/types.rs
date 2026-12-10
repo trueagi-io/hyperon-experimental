@@ -77,9 +77,18 @@ fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expect
 
     match (actual, meta, expected) {
         ([actual, actual_tail @ ..], [meta, meta_tail @ ..], [expected, expected_tail @ ..]) => {
+            // A type variable whose value is a meta-type demands that
+            // meta-type as if it were written. An expression is evaluated for
+            // it rather than held, so its own type is checked instead.
+            let held_meta = match expected {
+                Atom::Variable(var) if meta.first() != Some(&ATOM_TYPE_EXPRESSION) => bindings.resolve(var)
+                    .filter(|typ| [ATOM_TYPE_ATOM, ATOM_TYPE_SYMBOL, ATOM_TYPE_VARIABLE, ATOM_TYPE_EXPRESSION, ATOM_TYPE_GROUNDED].contains(typ)),
+                _ => None,
+            };
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
-                || meta.contains(expected);
+                || meta.contains(expected)
+                || held_meta.is_some_and(|kind| meta.contains(&kind));
             let matches: &mut dyn Iterator<Item=Bindings> = if undefined_or_meta {
                 &mut std::iter::once(bindings)
             } else {
