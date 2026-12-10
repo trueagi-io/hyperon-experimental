@@ -306,11 +306,22 @@ Input:
 Output:
 - [Bindings]
 
+# a type variable which has a value stands for it: the other type is
+# compared with that value, which the variable keeps; the comparison can
+# bind only variables which have no value
+$type1 = <$type1 with each variable which has a value in $bindings replaced by it>
+$type2 = <$type2 with each variable which has a value in $bindings replaced by it>
+
 if $type1 == %Undefined% or $type1 == Atom
     or $type2 == %Undefined% or $type2 == Atom:
         return [$bindings]
 
-return match_atoms($type1, $type2)
+# a type matches an identical type, even if custom matching of an atom
+# inside it would refuse that atom
+if $type1 == $type2:
+    return [$bindings]
+
+return [ $b for $m in match_atoms($type1, $type2) for $b in merge_bindings($m, $bindings) ]
 ```
 
 #### Interpret expression (interpret_expression)
