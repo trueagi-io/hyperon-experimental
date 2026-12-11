@@ -1032,6 +1032,246 @@ mod tests {
     }
 
     #[test]
+    fn meta_type_demanded_through_a_variable() {
+        // The result type $out is set to the demanded meta-type, and the
+        // result is then checked against $out.
+        let program = "
+            (: T Type) (: x T)
+            (: seven (-> $out)) (= (seven) 7)
+            (: ex (-> $out)) (= (ex) x)
+            (: eight (-> Number)) (= (eight) 8)
+            (: indirect (-> $out)) (= (indirect) (eight))
+            (: g (-> Grounded R)) (= (g $x) (got $x))
+            !(metta (seven) Grounded &self)
+            !(metta (ex) Symbol &self)
+            !(g (seven))
+            !(metta (indirect) Grounded &self)
+        ";
+        // (indirect) demands Grounded of (eight) through $out, as
+        // (metta (eight) Grounded &self) does in writing: the declared
+        // result type Number is compared with it before the call.
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!({Number::Integer(7)})],
+            vec![sym!("x")],
+            vec![expr!("got" {Number::Integer(7)})],
+            vec![expr!("Error" ("eight") ("BadType" "Grounded" "Number"))],
+        ]));
+    }
+
+    #[test]
+    fn meta_type_inferred_for_a_result_does_not_hold_its_computation() {
+        for kind in ["Atom", "Expression"] {
+            let program = format!("
+                (: Box (-> Type Type))
+                (: tag (Box {kind}))
+                (: f (-> (Box $t) $t))
+                (= (f $x) (effect))
+                (: effect (-> %Undefined%))
+                (= (effect) (add-atom &self did-run))
+                !(metta (effect) {kind} &self)
+                !(match &self did-run seen)
+                !(f tag)
+                !(match &self did-run seen)
+            ");
+            assert_eq!(run_program(&program), Ok(vec![
+                vec![expr!(("effect"))], vec![], vec![expr!()], vec![sym!("seen")],
+            ]), "{kind}");
+        }
+    }
+
+    #[test]
+    fn meta_type_inferred_for_a_result_checks_each_answer() {
+        let program = "
+            (: tag Expression)
+            (: f (-> $t $t))
+            (= (f $x) (answer))
+            (: answer (-> %Undefined%))
+            (= (answer) (left))
+            (= (answer) (right))
+            (= (answer) 7)
+        ";
+        let two_good = format!("{program} !(f tag)");
+        assert_eq_metta_results!(run_program(&two_good), Ok(vec![vec![expr!(("left")), expr!(("right"))]]));
+
+        let one_bad = "
+            (: tag Expression)
+            (: f (-> $t $t))
+            (= (f $x) 7)
+            !(f tag)
+        ";
+        assert_eq!(run_program(one_bad), Ok(vec![vec![expr!("Error" {Number::Integer(7)}
+            ("BadType" "Expression" "Number"))]]));
+
+        // Each alternative is checked before errors are set aside, and
+        // duplicates stay.
+        let alternatives = "
+            (: tag Expression)
+            (: f (-> $t $t))
+            (= (f $x) (superpose ((left) (left) 7 Empty (Error src why))))
+            !(f tag)
+        ";
+        assert_eq_metta_results!(run_program(alternatives), Ok(vec![vec![expr!(("left")), expr!(("left"))]]));
+
+        // With no answer of the right kind, the errors are the answers.
+        let only_errors = "
+            (: tag Expression)
+            (: f (-> $t $t))
+            (= (f $x) (superpose (7 Empty (Error src why))))
+            !(f tag)
+        ";
+        assert_eq_metta_results!(run_program(only_errors), Ok(vec![vec![
+            expr!("Error" "src" "why"),
+            expr!("Error" {Number::Integer(7)} ("BadType" "Expression" "Number")),
+        ]]));
+    }
+
+    #[test]
+    fn meta_type_demanded_through_a_variable_casts_as_written() {
+        // A symbol declared Expression passes a written Expression demand by
+        // its type, and the same demand held by a variable agrees.
+        let program = "
+            (: tok Expression)
+            (: tag Expression)
+            (: f (-> $t $t))
+            (= (f $x) tok)
+            !(metta tok Expression &self)
+            !(chain (unify $m Expression ok Empty) $k (metta tok $m &self))
+            !(f tag)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("tok")], vec![sym!("tok")], vec![sym!("tok")]]));
+    }
+
+    #[test]
+    fn meta_type_demanded_through_a_variable_checks_a_variable_by_its_value() {
+        // An answer which is a variable with a value, as chain returns when its
+        // template names a variable of the nested instruction, is its value.
+        let program = "
+            (: e Expression)
+            (: k (-> $t $t))
+            (= (k $x) (chain (unify $y (ok) ok no) $_ $y))
+            !(k e)
+            (: f (-> $t $t))
+            (= (f $x) (chain (unify $y 42 ok no) $_ $y))
+            !(f e)
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!(("ok"))],
+            vec![expr!("Error" {Number::Integer(42)} ("BadType" "Expression" "Number"))],
+        ]));
+        // An answer whose head stands for Error is an error, so another
+        // answer is selected over it.
+        let program = "
+            (: e Expression)
+            (: k (-> $t $t))
+            (= (k $x) (chain (unify $out ($h (effect) Code why) ok no) $_0 (chain (unify $h Error ok no) $_1 $out)))
+            (= (k $x) (fine))
+            !(k e)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![expr!(("fine"))]]));
+    }
+
+    #[test]
+    fn meta_type_demanded_through_a_variable_returns_an_error_as_it_is() {
+        // An error is an answer: it is returned as it is, and its payload
+        // does not run.
+        let program = "
+            (: Error (-> %Undefined% Atom Atom ErrorType))
+            (: effect (-> %Undefined%))
+            (= (effect) (add-atom &self seen))
+            !(collapse (chain (unify $m Expression ok Empty) $k
+                (metta (Error (effect) Code why) $m &self)))
+            !(collapse (match &self seen seen))
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!((("Error" ("effect") "Code" "why")))],
+            vec![expr!()],
+        ]));
+    }
+
+    #[test]
+    fn meta_type_inferred_expression_checks_answers_as_written() {
+        // u has no type and tag is declared Expression, so both pass a
+        // written Expression demand by their types; 7 is a Number. A call
+        // declared (Pair Number Number) which produces an expression passes
+        // the inferred Expression demand by its answer.
+        let program = "
+            (: tag Expression)
+            (: first (-> $t $t $t))
+            (= (first $a $b) $a)
+            (: Box (-> Type Type))
+            (: b (Box Expression))
+            (: f (-> (Box $t) $t))
+            (= (f $x) (superpose ((left) tag 7)))
+            (: MkPair (-> $a $b (Pair $a $b)))
+            (: mk (-> (Pair Number Number)))
+            (= (mk) (MkPair 1 2))
+            (: g (-> (Box $t) $t))
+            (= (g $x) (mk))
+            !(first u tag)
+            !(f b)
+            !(g b)
+        ";
+        assert_eq_metta_results!(run_program(program), Ok(vec![
+            vec![sym!("u")],
+            vec![expr!(("left")), sym!("tag")],
+            vec![expr!("MkPair" {Number::Integer(1)} {Number::Integer(2)})],
+        ]));
+    }
+
+    #[test]
+    fn meta_type_inferred_atom_accepts_any_answer() {
+        let program = "
+            (: Box (-> Type Type))
+            (: b (Box Atom))
+            (: f (-> (Box $t) $t))
+            (= (f $x) 7)
+            !(f b)
+            (: eight (-> Number))
+            (= (eight) (let $_ (add-atom &self did-run) 8))
+            (: g (-> (Box $t) $t))
+            (= (g $x) (eight))
+            !(g b)
+            !(match &self did-run seen)
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!({Number::Integer(7)})],
+            vec![expr!({Number::Integer(8)})],
+            vec![sym!("seen")],
+        ]));
+    }
+
+    #[test]
+    fn meta_type_variable_demanded_through_a_variable() {
+        let program = "
+            (: mk-var (-> $out)) (= (mk-var) $v)
+            (: seven (-> $out)) (= (seven) 7)
+            !(let $r (metta (mk-var) Variable &self) (get-metatype $r))
+            !(metta (seven) Variable &self)
+        ";
+        assert_eq!(run_program(program), Ok(vec![
+            vec![sym!("Variable")],
+            vec![expr!("Error" {Number::Integer(7)} ("BadType" "Variable" "Number"))],
+        ]));
+    }
+
+    #[test]
+    fn meta_type_inferred_for_a_parameter_does_not_hold_the_argument() {
+        // $t becomes Atom from the demanded result type, but the argument
+        // is still evaluated: only a written parameter type holds it.
+        let program = "
+            (: R (-> Type Type))
+            (: f (-> $t (R $t)))
+            (: result (R Atom))
+            (= (f $x) result)
+            (: effect (-> %Undefined%))
+            (= (effect) (add-atom &self did-run))
+            !(metta (f (effect)) (R Atom) &self)
+            !(match &self did-run seen)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("result")], vec![sym!("seen")]]));
+    }
+
+    #[test]
     fn sealed_op_execute() {
         let val = SealedOp{}.execute(&mut vec![expr!(x z), expr!("="(y z))]);
         assert!(atoms_are_equivalent(&val.unwrap()[0], &expr!("="(y z))));

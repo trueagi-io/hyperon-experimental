@@ -1112,8 +1112,34 @@ fn metta_impl(args: Atom, bindings: Bindings) -> MettaResult {
     if atom == EMPTY_SYMBOL || atom_is_error(&atom) {
         return once((return_atom(atom), bindings));
     }
+    // A type variable whose value is a meta-type demands that meta-type as
+    // if it were written, except that it does not hold an expression: only a
+    // demand which arrives as Atom or Expression itself holds one. Inferred
+    // argument types have already been handled by resolve_arg_evaluation_type.
+    let (typ, through_variable) = match &typ {
+        Atom::Variable(var) => match bindings.resolve(var).filter(is_meta_type) {
+            Some(kind) => (kind, true),
+            None => (typ, false),
+        },
+        _ => (typ, false),
+    };
 
     match &atom {
+        // Evaluate the expression which the demand would hold if written,
+        // then apply the demand to each answer.
+        Atom::Expression(e) if through_variable && !e.is_evaluated() && !atom_is_error(&atom)
+                && (typ == ATOM_TYPE_ATOM || typ == ATOM_TYPE_EXPRESSION) => {
+            let var = Atom::Variable(VariableAtom::new("x").make_unique());
+            let res = Atom::Variable(VariableAtom::new("res").make_unique());
+            // Each answer meets the demand as read through its bindings, and
+            // Atom accepts every answer so read.
+            let alternatives = Atom::expr([atom.clone(), var.clone(), typ, space.clone()]);
+            once((Atom::expr([CHAIN_SYMBOL, Atom::expr([COLLAPSE_BIND_SYMBOL, call_native!(interpret_expression, Atom::expr([atom, ATOM_TYPE_UNDEFINED, space]))]), var,
+                Atom::expr([CHAIN_SYMBOL, call_native!(check_alternatives, alternatives), res.clone(),
+                    return_atom(res)
+                ])
+            ]), bindings))
+        },
         _ if typ == ATOM_TYPE_ATOM => once((return_atom(atom), bindings)),
         Atom::Variable(_) => once((return_atom(atom), bindings)),
         Atom::Symbol(_) if typ == ATOM_TYPE_SYMBOL => once((return_atom(atom), bindings)),
@@ -1158,15 +1184,28 @@ fn get_meta_type(atom: &Atom) -> Atom {
     }
 }
 
-fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -> MettaResult {
-    let space = space.as_gnd::<DynSpace>().unwrap();
+/// The written demand Atom or Expression applied to a completed answer:
+/// Atom keeps it, and Expression keeps an expression and casts a symbol or a
+/// grounded atom as type_cast does.
+fn apply_demand_to_answer(space: &DynSpace, atom: Atom, demand: &Atom, bindings: Bindings) -> Vec<(Atom, Bindings)> {
+    // An answer which is a variable with a value is checked as that value,
+    // and one whose head stands for Error is that error to the selection.
+    let atom = read_through_bindings(atom, &bindings);
+    match &atom {
+        _ if *demand == ATOM_TYPE_ATOM || atom == EMPTY_SYMBOL => vec![(atom, bindings)],
+        Atom::Variable(_) | Atom::Expression(_) => vec![(atom, bindings)],
+        Atom::Symbol(_) | Atom::Grounded(_) => cast(space, atom, demand.clone(), bindings).collect(),
+    }
+}
+
+fn cast(space: &DynSpace, atom: Atom, expected_type: Atom, bindings: Bindings) -> Box<dyn Iterator<Item=(Atom, Bindings)>> {
     let types = iter_atom_types(space, &atom);
 
     let mut errors = Vec::new();
     let mut invalid = Vec::new();
     for actual_type in types {
         if actual_type.is_search_limit() {
-            return once((return_atom(actual_type.into_error_unchecked()), bindings));
+            return Box::new(std::iter::once((actual_type.into_error_unchecked(), bindings)));
         }
         if !actual_type.is_valid() {
             invalid.extend(actual_type.into_error());
@@ -1175,7 +1214,7 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
         let actual_type = actual_type.into_atom();
         let res = match_types(space, &expected_type, &actual_type, bindings.clone());
         match res {
-            Ok(it) => return Box::new(it.map(move |b| (return_atom(atom.clone()), b))),
+            Ok(it) => return Box::new(it.map(move |b| (atom.clone(), b))),
             Err(_) => errors.push(actual_type),
         }
     }
@@ -1183,13 +1222,18 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
     // An atom whose every typing is an error answers with those errors, as
     // its evaluation does.
     if errors.is_empty() && !invalid.is_empty() {
-        return Box::new(invalid.into_iter().map(move |err| (return_atom(err), bindings.clone())));
+        return Box::new(invalid.into_iter().map(move |err| (err, bindings.clone())));
     }
 
     Box::new(errors.into_iter().map(move |actual_type| {
         let err = error_atom(atom.clone(), Atom::expr([BAD_TYPE_SYMBOL, expected_type.clone(), actual_type]));
-        (return_atom(err), bindings.clone())
+        (err, bindings.clone())
     }))
+}
+
+fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -> MettaResult {
+    let space = space.as_gnd::<DynSpace>().unwrap();
+    Box::new(cast(space, atom, expected_type, bindings).map(|(atom, bindings)| (return_atom(atom), bindings)))
 }
 
 fn wildcard_type(typ: &Atom) -> bool {
@@ -1214,15 +1258,37 @@ fn match_types(space: &DynSpace, type1: &Atom, type2: &Atom, bindings: Bindings)
 }
 
 fn check_alternatives(args: Atom, bindings: Bindings) -> MettaResult {
-    let (original, expr) = match_atom!{
-        args ~ [original, Atom::Expression(expr)] => (original, expr),
+    let (original, expr, demand) = match_atom!{
+        args ~ [original, Atom::Expression(expr)] => (original, expr, None),
         _ => {
-            let error = format!("expected args: ((: expr Expression)), found: {}", args);
-            return once((return_atom(error_msg(call_native!(check_alternatives, args), error)), bindings));
+            match_atom!{
+                args ~ [original, Atom::Expression(expr), demand, space]
+                    if is_meta_type(demand) && space.as_gnd::<DynSpace>().is_some() => (original, expr, Some((demand, space))),
+                _ => {
+                    let error = format!("expected args: (atom (: results Expression) [demand space]), found: {}", args);
+                    return once((return_atom(error_msg(call_native!(check_alternatives, args), error)), bindings));
+                }
+            }
         }
     };
-    let results = expr.into_children().into_iter()
-        .map(atom_into_atom_bindings);
+    let answers = expr.into_children().into_iter().map(atom_into_atom_bindings);
+    match demand {
+        None => select_alternatives(original, answers),
+        Some((demand, space)) => {
+            let space = space.as_gnd::<DynSpace>().unwrap();
+            let checked: Vec<(Atom, Bindings)> = answers
+                .flat_map(|(atom, bindings)| apply_demand_to_answer(space, atom, &demand, bindings))
+                .collect();
+            select_alternatives(original, checked.into_iter())
+        },
+    }
+}
+
+/// Return the answers which are not errors, or the errors if there is no
+/// other answer.
+fn select_alternatives<I>(original: Atom, results: I) -> MettaResult
+    where I: 'static + Iterator<Item=(Atom, Bindings)> + Clone
+{
     let mut succ = results.clone()
         .filter(|(atom, _bindings)| !atom_is_error(&atom))
         .map(move |(mut atom, bindings)| {
@@ -2205,6 +2271,30 @@ mod tests {
             atom_bindings_into_atom(expr!("green"), bind!{}),
             atom_bindings_into_atom(expr!("blue"), bind!{})
         ]);
+    }
+
+    #[test]
+    fn meta_type_demanded_through_a_variable_selects_answers_read_through_bindings() {
+        // An answer whose head is a variable standing for Error is an error to
+        // the selection under Atom as under Expression, while that variable is
+        // still in use.
+        let space = space("(: superpose-bind (-> Atom %Undefined%))");
+        let head = VariableAtom::new("head");
+        let hidden = atom_bindings_into_atom(
+            Atom::expr([Atom::Variable(head.clone()), sym!("bad"), sym!("Code")]),
+            Bindings::new().add_var_binding(&head, sym!("Error")).unwrap());
+        let fine = atom_bindings_into_atom(expr!(("fine")), Bindings::new());
+        let alternatives = Atom::expr([hidden, fine]);
+        for demand in [ATOM_TYPE_ATOM, ATOM_TYPE_EXPRESSION] {
+            let program = apply_bindings_to_atom_move(metta_atom("
+                (chain (unify $t $demand ok no) $_
+                    (chain (metta (superpose-bind $alternatives) $t $space) $r
+                        (Pair $head $r)))"),
+                &bind!{ demand: demand.clone(), alternatives: alternatives.clone(), space: Atom::gnd(space.clone()) });
+            let result = interpret(space.clone(), &program).unwrap();
+            assert!(matches!(&result[..], [Atom::Expression(pair)] if pair.children()[2] == expr!(("fine"))),
+                "{}: {:?}", demand, result);
+        }
     }
 
     fn space(text: &str) -> DynSpace {
