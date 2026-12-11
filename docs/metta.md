@@ -120,6 +120,11 @@ All of them except the `Type` affect the order of the expression evaluation.
 Last four types correspond to the types of the atoms defined by the grammar.
 These types plus `Atom` are referred below as meta-types. `Atom` is a special
 meta-type which matches any atom and used for changing the order of evaluation.
+When evaluating arguments, only a meta-type already present in the
+operator's parameter types before checking the call can hold an argument.
+Binding a type variable to a meta-type, either while checking the call or
+while evaluating its arguments, does not hold an argument. For example,
+`(== (cdr-atom (1 2 3)) (cons-atom 2 (3)))` evaluates both arguments.
 
 
 #### Special function results
@@ -239,6 +244,14 @@ intuitive understanding how two-side unification and bindings merging works.
 
 #### Evaluate atom (metta)
 
+A demand reaches `metta` either as a type, possibly after the values of
+variables were substituted into it, or as a type variable whose value in
+`$bindings` is a meta-type. The second demands that meta-type, as if it were
+written, with one difference: it does not hold an expression. Where `Atom` or
+`Expression` would return an unevaluated expression as it is, the expression is
+evaluated without a result type demand, and the demand is then applied to each
+answer, read through its bindings.
+
 ```
 Input:
 - $atom - atom to be evaluated
@@ -250,8 +263,17 @@ Output:
 - [(Atom, Bindings)]
 
 $metatype =  <meta-type of the $atom>
+$through_variable = False
+if $type is a variable whose value in $bindings is a meta-type:
+    $type = <that meta-type>
+    $through_variable = True
 if $atom == Empty or $atom ~ (Error ...):
     return [($atom, $bindings)]
+elif $through_variable and ($type == Atom or $type == Expression)
+        and $metatype == Expression and not <$atom is evaluated already>:
+    $results = [($a, $ab) for ($r, $rb) in interpret_expression($atom, %Undefined%, $space, $bindings)
+        for ($a, $ab) in metta($r, $type, $space, $rb)]
+    <select from $results as in the last case>
 elif $type == Atom or $type == $metatype or $metatype == Variable:
     return [($atom, $bindings)]
 elif $metatype == Expression and <$atom is evaluated already>:
@@ -464,7 +486,8 @@ Output:
 $result = []
 $op = <head of the $atom tuple>
 $args = <tail of the $atom tuple>
-$arg_types = <list of the argument types extracted from $op_type>
+$arg_types = <list of the argument types extracted from $op_type, keeping track of
+    the positions whose type was a variable before applying $bindings>
 for ($h, $hb) in metta($op, $op_type, $space, $bindings):
     if $h == Empty or $h ~ (Error ...):
         $result += [($h, $hb)]
@@ -494,6 +517,9 @@ $atom = <head of the $args tuple>
 $args_tail = <tail of the $args tuple>
 $type = <head of the $types tuple>
 $types_tail = <tail of the $types tuple>
+if <this argument type was a variable before checking the call>
+        and <the type under the current $bindings is a meta-type>:
+    $type = %Undefined%
 for ($h, $hb) in metta($atom, $type, $space, $bindings):
     if ($h == Empty or $h ~ (Error ...)) and $h != $atom:
         $result += [($h, $hb)]
