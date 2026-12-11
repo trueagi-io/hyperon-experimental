@@ -174,6 +174,13 @@ pub trait Space: std::fmt::Debug + std::fmt::Display {
     /// ```
     fn query(&self, query: &Atom) -> BindingsSet;
 
+    /// Conservatively tests whether a single-atom query with this fixed
+    /// prefix could return a result. Spaces without an index may use the
+    /// default answer and run the complete query.
+    fn may_match_prefix(&self, _prefix: &[index::PrefixKey<'_>]) -> bool {
+        true
+    }
+
     /// Executes `pattern` query on the space and for each result substitutes
     /// variables in `template` by the values from `pattern`. Returns results
     /// of the substitution.
@@ -311,7 +318,14 @@ impl core::fmt::Debug for DynSpace {
 
 impl Display for DynSpace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", &*self.0.borrow())
+        // A space can be formatted (for a trace or an error atom) while it is being
+        // mutated, e.g. a grounded op that writes the space and whose own logging walks
+        // it. Display must not panic on that re-entrant borrow, so fall back to a stable
+        // placeholder when the cell is already borrowed.
+        match self.0.try_borrow() {
+            Ok(space) => write!(f, "{}", &*space),
+            Err(_) => write!(f, "<space>"),
+        }
     }
 }
 
