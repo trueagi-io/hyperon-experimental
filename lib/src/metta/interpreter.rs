@@ -1269,6 +1269,11 @@ fn wildcard_type(typ: &Atom) -> bool {
 }
 
 fn match_types(space: &DynSpace, type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
+    // A type variable which has a value stands for it: each type is compared
+    // with that value, which the variable keeps.
+    let type1 = resolve_type(type1, &bindings);
+    let type2 = resolve_type(type2, &bindings);
+    let (type1, type2) = (type1.as_ref(), type2.as_ref());
     // A type matches an identical type, even one containing a grounded atom
     // whose custom matching refuses itself, such as an empty space.
     if wildcard_type(type1) || wildcard_type(type2) || type1 == type2 {
@@ -1589,6 +1594,10 @@ fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
         mut actual_args: std::slice::Iter<'a, Atom>, mut arg_types: std::slice::Iter<'a, Atom>,
         expected_type: &'a Atom, space: &'a DynSpace, bindings: Bindings, pending: Vec<Pending>) -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + 'a> {
     let direct = move |actual: &Atom, formal: &Atom, bindings: &Bindings| {
+        // A type variable which has a value stands for it.
+        let actual = resolve_type(actual, bindings);
+        let formal = resolve_type(formal, bindings);
+        let (actual, formal) = (actual.as_ref(), formal.as_ref());
         if wildcard_type(formal) || wildcard_type(actual) {
             Some(once(bindings.clone()))
         } else {
@@ -2355,9 +2364,11 @@ mod tests {
     }
 
     #[test]
-    fn interpret_result_keeps_type_refined_by_operator() {
-        // Evaluating the operator (get-fn) gives f-acc, whose type refines
-        // $out to (T &accept), which accepts the result's type (T BType).
+    fn interpret_result_type_variable_keeps_the_expected_type() {
+        // Checking the call sets $out to the expected (T AType). Evaluating
+        // the operator (get-fn) gives f-acc, whose (T &accept) matches $out's
+        // value through the space and does not replace it, so the result's
+        // type (T BType) is checked against (T AType).
         let accepted_types = Atom::gnd(space("AType BType"));
         let space = space("
             (: item-b (T BType))
@@ -2368,7 +2379,8 @@ mod tests {
         space.borrow_mut().add(Atom::expr([sym!(":"), sym!("f-acc"),
             Atom::expr([sym!("->"), Atom::expr([sym!("T"), accepted_types])])]));
         let call = Atom::expr([METTA_SYMBOL, expr!((("get-fn"))), expr!("T" "AType"), Atom::gnd(space.clone())]);
-        assert_eq!(call_interpret(space, &call), vec![sym!("item-b")]);
+        assert_eq!(call_interpret(space, &call),
+            vec![expr!("Error" "item-b" ("BadType" ("T" "AType") ("T" "BType")))]);
     }
 
     #[test]
@@ -2389,9 +2401,10 @@ mod tests {
     }
 
     #[test]
-    fn interpret_result_keeps_type_refined_by_operator_overload() {
+    fn interpret_result_type_variable_keeps_the_expected_type_against_overload() {
         // Casting f to the applicable signature matches its other signature,
-        // which sets $out to (T &accept), and (T &accept) accepts (T BType).
+        // whose (T &accept) matches $out's value, the expected (T AType),
+        // and does not replace it.
         use crate::metta::runner::run_program;
         let program = "
             !(bind! &empty (new-space))
@@ -2408,7 +2421,7 @@ mod tests {
             !(metta (f a) (T AType) &self)
         ";
         assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM], vec![UNIT_ATOM],
-            vec![UNIT_ATOM], vec![sym!("item-b")]]));
+            vec![UNIT_ATOM], vec![expr!("Error" "item-b" ("BadType" ("T" "AType") ("T" "BType")))]]));
     }
 
     #[test]

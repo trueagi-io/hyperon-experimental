@@ -179,7 +179,7 @@ fn has_variable(typ: &Atom) -> bool {
     }
 }
 
-fn resolve_type<'a>(typ: &'a Atom, bindings: &Bindings) -> Cow<'a, Atom> {
+pub(crate) fn resolve_type<'a>(typ: &'a Atom, bindings: &Bindings) -> Cow<'a, Atom> {
     fn has_bound_variable(typ: &Atom, bindings: &Bindings) -> bool {
         match typ {
             Atom::Variable(v) => bindings.contains_var(v),
@@ -478,9 +478,17 @@ fn check_arg_types_internal(space: &DynSpace, actual: &[Vec<AtomType>], meta: &[
 
     match (actual, meta, expected) {
         ([actual, actual_tail @ ..], [meta, meta_tail @ ..], [expected, expected_tail @ ..]) => {
+            // A type variable which has a value stands for it: the argument's
+            // type is compared with that value, which the variable keeps. A
+            // value Atom or %Undefined% fits an argument which has a type, but
+            // not an ill-typed one, which is evaluated.
+            let expected_now = resolve_type(expected, &bindings);
+            let wildcard_value = (*expected_now == ATOM_TYPE_UNDEFINED || *expected_now == ATOM_TYPE_ATOM)
+                && actual.iter().any(AtomType::is_valid);
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
-                || meta.contains(expected);
+                || meta.contains(expected)
+                || wildcard_value;
             let position = start_len - actual_tail.len();
             if undefined_or_meta {
                 check_arg_types_internal(space, actual_tail, meta_tail, expected_tail, bindings, pending, types, fn_type_atom, atom, ret_typ, start_len);
@@ -1226,6 +1234,11 @@ pub(crate) fn match_types_with_conversion(
     match_syntax: fn(&Atom, &Atom) -> MatchResultIter,
     accepts: &dyn Fn(&Atom, &Atom) -> bool,
 ) -> Option<MatchResultIter> {
+    // A type variable which has a value stands for it: each type is compared
+    // with that value, which the variable keeps.
+    let left = resolve_type(left, bindings);
+    let right = resolve_type(right, bindings);
+    let (left, right) = (left.as_ref(), right.as_ref());
     let match_under_bindings = |left, right| {
         let mut candidates = match_syntax(left, right);
         if bindings.is_empty() {
