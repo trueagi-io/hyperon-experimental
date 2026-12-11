@@ -1638,7 +1638,16 @@ fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
         },
         Some(actual_arg) => {
             let formal_arg_type = arg_types.next().unwrap();
-            if is_meta_type(formal_arg_type) && match_meta_types(&get_meta_type(actual_arg), formal_arg_type) {
+            // A type variable whose value is a meta-type demands that
+            // meta-type as if it were written. An expression is evaluated
+            // for it rather than held, so its own type is checked instead.
+            let formal_kind = match formal_arg_type {
+                Atom::Variable(var) if !matches!(actual_arg, Atom::Expression(_)) =>
+                    bindings.resolve(var).filter(is_meta_type),
+                typ if is_meta_type(typ) => Some(typ.clone()),
+                _ => None,
+            };
+            if formal_kind.is_some_and(|kind| match_meta_types(&get_meta_type(actual_arg), &kind)) {
                 check_if_function_type_is_applicable_(expr, op_type, actual_args, arg_types, expected_type, space, bindings, pending)
             } else {
                 let actual_arg_types = iter_atom_types(space, actual_arg)

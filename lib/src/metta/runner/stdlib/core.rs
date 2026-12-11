@@ -1375,4 +1375,31 @@ mod tests {
         ";
         assert_eq!(run_program(program), Ok(vec![vec![]]));
     }
+
+    #[test]
+    fn meta_type_held_by_a_parameter_variable_checks_the_argument_kind() {
+        // $t stands for Symbol: a symbol fits whatever its type, as for a
+        // parameter written Symbol. For a variable's meta-type an expression
+        // is evaluated rather than held, and its own type is checked.
+        let program = "
+            (: Box (-> Type Type))
+            (: box-symbol (Box Symbol))
+            (: box-expression (Box Expression))
+            (: n Number)
+            (: a Atom)
+            (: bad (-> String Number))
+            (: h (-> (Box $t) $t R))
+            (= (h $b $x) (got $x))
+            !(get-type (h box-symbol n))
+            !(h box-symbol n)
+            !(get-type (h box-symbol a))
+            !(h box-symbol a)
+            !(h box-expression (let $_ (add-atom &self seen) (x y)))
+            !(match &self seen yes)
+            !(get-type (h box-expression (bad 1)))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("R")], vec![expr!("got" "n")],
+            vec![sym!("R")], vec![expr!("got" "a")], vec![expr!("got" ("x" "y"))], vec![sym!("yes")],
+            vec![]]));
+    }
 }

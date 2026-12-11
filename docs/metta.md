@@ -589,6 +589,15 @@ Input:
 Output:
 - [Err(Type) | Ok(Bindings, PendingEqualities)]
 
+# a meta-type, written or the value of a type variable, takes an argument
+# of its kind; an expression is evaluated for a type variable's meta-type
+# rather than held, so its own type is checked instead
+$kind = <$expected_type if it is a meta-type, or its value in $bindings
+         if it is a variable whose value is a meta-type and $argument is
+         not an expression>
+if $kind == Atom or $kind == <meta-type of the $argument>:
+    return [Ok($bindings, [])]
+
 $actual_types = <list of the types of the $argument from the $space>
 $result = []
 for $t in $actual_types:
