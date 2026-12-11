@@ -1231,6 +1231,34 @@ fn cast(space: &DynSpace, atom: Atom, expected_type: Atom, bindings: Bindings) -
     }))
 }
 
+/// Whether checking a result against `typ` is the same as checking it against
+/// a variable bound to `typ`. It is when `typ` is itself a variable, and when
+/// `typ` consists of symbols and expressions only: matching such a type has no
+/// custom matcher, `%Undefined%` or variable of its own, so neither the order
+/// of the comparison nor the way bindings merge can change its outcome. A
+/// meta-type is excluded, since a demand for it through a variable differs.
+fn checks_alike(typ: &Atom) -> bool {
+    match typ {
+        Atom::Variable(_) => true,
+        _ => !is_meta_type(typ) && typ.iter().all(|atom| match atom {
+            Atom::Symbol(_) => *atom != ATOM_TYPE_UNDEFINED,
+            Atom::Expression(_) => true,
+            _ => false,
+        }),
+    }
+}
+
+/// Whether `ret_type` is a variable which occurs in none of the parameter
+/// types of the function type `op_type`.
+fn is_free_result_variable(op_type: &Atom, ret_type: &Atom) -> bool {
+    let Atom::Variable(var) = ret_type else { return false };
+    match atom_as_slice(op_type) {
+        Some([_arrow, params @ .., _ret]) => params.iter()
+            .all(|param| !param.iter().any(|atom| matches!(atom, Atom::Variable(v) if v == var))),
+        _ => false,
+    }
+}
+
 fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -> MettaResult {
     let space = space.as_gnd::<DynSpace>().unwrap();
     Box::new(cast(space, atom, expected_type, bindings).map(|(atom, bindings)| (return_atom(atom), bindings)))
@@ -1330,6 +1358,11 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                 return Box::new(actual_types.into_iter().map(move |t| (return_atom(t.into_error_unchecked()), bindings.clone())))
             }
 
+            // Evaluating a symbol or grounded operator with a single type
+            // only renames its result type variable; an operator which is an
+            // expression, or which has several types, can refine it.
+            let op_renames_result_type = matches!(op, Atom::Symbol(_) | Atom::Grounded(_))
+                && actual_types.len() == 1;
             let mut func_types = actual_types.iter()
                 .filter(|t| t.is_valid() && t.is_function())
                 .map(AtomType::as_atom)
@@ -1357,6 +1390,17 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                             } else if ret_type == ATOM_TYPE_UNDEFINED {
                                 // %Undefined% says nothing about the result,
                                 // so the caller's expected type still applies.
+                                ret_type = expr_typ.clone();
+                            }
+                            // A result type variable which no parameter type
+                            // mentions, as in if's (-> Bool Atom Atom $t), and
+                            // which evaluating the operator cannot refine, is
+                            // bound only by matching the expected type, and a
+                            // new one at each call would accumulate in a loop.
+                            // Check the result against the expected type itself
+                            // where that is the same check.
+                            if op_renames_result_type && is_free_result_variable(&op_type, &ret_type)
+                                    && checks_alike(&expr_typ) {
                                 ret_type = expr_typ.clone();
                             }
                             let reduced = Atom::Variable(VariableAtom::new("reduced").make_unique());
@@ -2271,6 +2315,129 @@ mod tests {
             atom_bindings_into_atom(expr!("green"), bind!{}),
             atom_bindings_into_atom(expr!("blue"), bind!{})
         ]);
+    }
+
+    #[test]
+    fn interpret_result_keeps_type_refined_by_argument_matcher() {
+        let accepted_types = Atom::gnd(space("AType BType"));
+        let space = space("
+            (: y BType)
+            (: f (-> $t $t))
+            (= (f $x) y)
+        ");
+        space.borrow_mut().add(Atom::expr([sym!(":"), sym!("x"), accepted_types]));
+        let call = Atom::expr([METTA_SYMBOL, Atom::expr([sym!("f"), sym!("x")]), sym!("AType"), Atom::gnd(space.clone())]);
+        assert_eq!(call_interpret(space, &call), vec![sym!("y")]);
+    }
+
+    #[test]
+    fn interpret_result_binds_open_expected_type_to_each_answer() {
+        // superpose's result type %Undefined% takes on the type expected of
+        // the call, so each answer binds the open $wanted to its own type.
+        use crate::metta::runner::{EnvBuilder, Metta};
+        use crate::metta::text::SExprParser;
+        let metta = Metta::new(Some(EnvBuilder::test_env()));
+        let result = metta.run(SExprParser::new("
+            (: n Number)
+            (: s String)
+            (: choose (-> Atom $out))
+            (= (choose $x) (superpose (n s)))
+            !(collapse-bind (metta (choose ok) $wanted &self))
+        ")).unwrap();
+        let wanted = VariableAtom::new("wanted");
+        let branches = atom_as_slice(&result[0][0]).unwrap();
+        assert_eq!(branches.len(), 2);
+        for branch in branches {
+            let (answer, bindings) = atom_into_atom_bindings(branch.clone());
+            let typ = if answer == sym!("s") { sym!("String") } else { sym!("Number") };
+            assert_eq!(bindings.resolve(&wanted), Some(typ), "answer {}", answer);
+        }
+    }
+
+    #[test]
+    fn interpret_result_keeps_type_refined_by_operator() {
+        // Evaluating the operator (get-fn) gives f-acc, whose type refines
+        // $out to (T &accept), which accepts the result's type (T BType).
+        let accepted_types = Atom::gnd(space("AType BType"));
+        let space = space("
+            (: item-b (T BType))
+            (= (f-acc) item-b)
+            (: (get-fn) (-> $out))
+            (= (get-fn) f-acc)
+        ");
+        space.borrow_mut().add(Atom::expr([sym!(":"), sym!("f-acc"),
+            Atom::expr([sym!("->"), Atom::expr([sym!("T"), accepted_types])])]));
+        let call = Atom::expr([METTA_SYMBOL, expr!((("get-fn"))), expr!("T" "AType"), Atom::gnd(space.clone())]);
+        assert_eq!(call_interpret(space, &call), vec![sym!("item-b")]);
+    }
+
+    #[test]
+    fn interpret_result_type_refined_by_operator_reaches_the_error() {
+        // Evaluating the operator (get-fn) refines $out to Number, and the
+        // error for "oops" names that type, not the expected type variable.
+        use crate::metta::runner::run_program;
+        use hyperon_atom::gnd::str::Str;
+        let program = r#"
+            (: f-num (-> Number))
+            (= (f-num) "oops")
+            (: get-fn (-> (-> $out)))
+            (= (get-fn) f-num)
+            !(let (($r $b)) (collapse-bind (metta ((get-fn)) $wanted &self)) $r)
+        "#;
+        assert_eq!(run_program(program), Ok(vec![vec![
+            expr!("Error" {Str::from_str("oops")} ("BadType" "Number" "String"))]]));
+    }
+
+    #[test]
+    fn interpret_result_keeps_type_refined_by_operator_overload() {
+        // Casting f to the applicable signature matches its other signature,
+        // which sets $out to (T &accept), and (T &accept) accepts (T BType).
+        use crate::metta::runner::run_program;
+        let program = "
+            !(bind! &empty (new-space))
+            !(bind! &accept (new-space))
+            !(add-atom &accept AType)
+            !(add-atom &accept BType)
+            (: T (-> Atom Type))
+            (: In (-> Atom Atom Type))
+            (: a (In AType $unused))
+            (: item-b (T BType))
+            (: f (-> (In &accept &empty) $out))
+            (: f (-> (In BType $dummy) (T &accept)))
+            (= (f $x) item-b)
+            !(metta (f a) (T AType) &self)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM], vec![UNIT_ATOM], vec![UNIT_ATOM],
+            vec![UNIT_ATOM], vec![sym!("item-b")]]));
+    }
+
+    #[test]
+    fn interpret_loop_keeps_bindings_bounded() {
+        // The result type of each application of `when` is a new variable,
+        // equal to the type expected of the application: the previous
+        // application's result type.
+        let space = space("
+            (: when (-> Bool Atom Atom $t))
+            (= (when True $then $else) $then)
+            (= (when False $then $else) $else)
+            (= (zero? Z) True)
+            (= (zero? (S $n)) False)
+            (= (pred (S $n)) $n)
+            (= (loop $n) (when (zero? $n) done (loop (pred $n))))
+        ");
+        let mut number = sym!("Z");
+        for _ in 0..30 {
+            number = Atom::expr([sym!("S"), number]);
+        }
+        let call = Atom::expr([METTA_SYMBOL, Atom::expr([sym!("loop"), number]), ATOM_TYPE_UNDEFINED, Atom::gnd(space.clone())]);
+        let mut state = interpret_init(space, &call);
+        let mut largest = 0;
+        while state.has_next() {
+            state = interpret_step(state);
+            largest = state.plan.iter().map(|InterpretedAtom(_, bindings)| bindings.len()).fold(largest, usize::max);
+        }
+        assert_eq!(state.into_result(), Ok(vec![sym!("done")]));
+        assert!(largest < 10, "bindings grew to {} variables", largest);
     }
 
     #[test]
