@@ -23,11 +23,11 @@
 ; "For all x, if Human(x) then Mortal(x)"
 (: HumansAreMortal (-> (Human $t) (Mortal $t)))
 ; NOTE: MeTTa doesn't differentiate between type constructors and
-;       other symbols (including functional) of the same type.
-;       Thus, ATM, we cannot prove any proposition with universal
-;       quantification (e.g., that all humans are mortal) by
-;       providing a total function as an instance of a
-;       corresponding type.
+;       other symbols (including functional) of the same type, so
+;       `HumansAreMortal` is an axiom here. A universally quantified
+;       proposition can also be proven, by a function of a dependent
+;       type whose equations MeTTa checks (see d6_proofs.metta), but
+;       MeTTa doesn't check that such a function is total.
 
 ; These might be considered as assertions that Plato and
 ; Socrates are Humans:
@@ -79,11 +79,13 @@
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ; A standard type-theoretic way of saying that some equality is true
 ; is to present an instance of the corresponding equality type.
+; A dependent argument type `(: $x $T)` names the argument, so the
+; type of `(Refl x)` mentions `x` itself rather than its type.
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; (: Refl (-> (: $x $T) (= $x $x))).
-; As per https://github.com/trueagi-io/hyperon-experimental/issues/177 ,
-; there is no way to match both argument and its type in type definition.
-; Such syntax `(: (Refl $x) (-> Type (= $x $x)))` also doesn't work now.
+(: Refl (-> (: $x $T) (= $x $x)))
+!(assertEqual
+  (get-type (Refl Socrates))
+  (= Socrates Socrates))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

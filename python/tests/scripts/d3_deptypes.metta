@@ -37,6 +37,20 @@
   (get-type (drop Nil))
   ())
 
+; A dependent argument type `(: $n Nat)` names the argument, so the
+; result type can mention the argument's value: `replicate` builds a
+; `Vec` whose length is its first argument.
+(: replicate (-> (: $n Nat) $t (Vec $t $n)))
+(= (replicate Z $x) Nil)
+(= (replicate (S $n) $x) (Cons $x (replicate $n $x)))
+
+!(assertEqual
+  (get-type (replicate (S (S Z)) 0))
+  (Vec Number (S (S Z))))
+!(assertEqual
+  (replicate (S (S Z)) 0)
+  (Cons 0 (Cons 0 Nil)))
+
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -72,3 +86,13 @@
 !(assertEqualToResult
    (dropN NilN)
   ((dropN NilN)))
+
+; Types are equal up to evaluation, so a function which demands a
+; vector of length 2 accepts one whose length is computed by `+`.
+(: needs2 (-> (VecN $t 2) Bool))
+!(assertEqual
+  (get-type (needs2 (ConsN "1" (ConsN "2" NilN))))
+  Bool)
+!(assertEqualToResult
+  (get-type (needs2 (ConsN "1" NilN)))
+  ())

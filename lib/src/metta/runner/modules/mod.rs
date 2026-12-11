@@ -320,6 +320,9 @@ impl MettaMod {
     /// A convenience to add an an atom to a module's Space, if it passes type-checking
     pub(crate) fn add_atom(&self, atom: Atom, type_check: bool) -> Result<(), Vec<Atom>> {
         if type_check {
+            if let Some(error) = crate::metta::types::declaration_scope_error(&atom) {
+                return Err(vec![error]);
+            }
             let types = get_atom_types(&self.space, &atom);
             if types.iter().all(AtomType::is_error) {
                 return Err(types.into_iter().map(AtomType::into_error_unchecked).collect());
