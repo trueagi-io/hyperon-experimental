@@ -1607,6 +1607,20 @@ mod tests {
     }
 
     #[test]
+    fn metta_add_type_check_compares_equation_with_declaration() {
+        let program = "
+            (: = (-> $t $t %Undefined%))
+            (: foo (-> A B))
+            (= (foo $x) $x)
+        ";
+
+        let metta = Metta::new_core(None, Some(EnvBuilder::test_env()));
+        metta.settings().set("type-check".into(), sym!("auto"));
+        let result = metta.run(SExprParser::new(program));
+        assert_eq!(result, Ok(vec![vec![expr!("Error" ("=" ("foo" x) x) ("BadArgType" {Number::Integer(2)} "B" "A"))]]));
+    }
+
+    #[test]
     fn metta_interpret_type_check() {
         let program = "
             (: foo (-> A B))

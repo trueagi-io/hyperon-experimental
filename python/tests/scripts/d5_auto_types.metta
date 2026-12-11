@@ -25,6 +25,11 @@ Auto type-checking can be enabled
 (HumansAreMortal SocratesIsHuman)
 (== Mortal Human)
 
+; equations are checked too: the pattern gives `$h` the type of its
+; position, and the body must agree with it
+(: mortalOf (-> (Human $t) (Mortal $t)))
+(= (mortalOf $h) (HumansAreMortal $h))
+
 ; badly typed examples produce `Error` grounded values describing the issue:
 !(assertEqualToResult
    (== SocratesIsHuman SamIsMortal)
@@ -57,8 +62,10 @@ Auto type-checking can be enabled
 ; internal call doesn't pass type check even if wrapped
 ; by a function with type parameter:
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
-; let binds without type checking, but errors when used
-(let $x (+ 5 "S") $x)
+; let checks the value it binds: its pattern has the value's type
+!(assertEqualToResult
+   (get-type (let $x (+ 5 "S") $x))
+   ())
 
 (: f (-> $t Number))
 !(assertEqualToResult

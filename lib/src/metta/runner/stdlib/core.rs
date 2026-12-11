@@ -704,6 +704,61 @@ mod tests {
     }
 
     #[test]
+    fn conversion_does_not_check_against_a_held_type() {
+        let program = "
+            (: Nat Type) (: Z Nat) (: Bool Type) (: yes Bool)
+            (: Choice (-> Atom Type))
+            (= (Choice $t) (function (chain (metta Z $t &self) $r
+                             (unify $r Z (return Nat) (return Bool)))))
+            (: check (-> (Choice $t) Result))
+            (: check-known (-> (: $t Atom) (Choice $t) Result))
+            !(get-type (check yes))
+            !(get-type (check Z))
+            !(get-type (check-known Nat Z))
+            !(get-type (check-known Bool yes))
+        ";
+        // Whether Z has the type $t depends on $t, so (Choice $t) stays as
+        // written; a known $t decides it.
+        assert_eq!(run_program(program), Ok(vec![vec![], vec![],
+            vec![sym!("Result")], vec![sym!("Result")]]));
+    }
+
+    #[test]
+    fn a_type_computed_as_atom_is_gradual_like_a_declared_one() {
+        let program = "
+            (: Nat Type)
+            (= (Dyn) Atom) (= (Kind) Symbol)
+            (: raw (-> (Dyn)))
+            (: declared (-> Atom))
+            (: want-nat (-> Nat Result))
+            (: want-kind (-> (Kind) Symbol))
+            !(get-type (want-nat (declared)))
+            !(get-type (want-nat (raw)))
+            !(get-type (want-kind (raw)))
+        ";
+        // Atom fits Nat whether written or computed, but not the narrower Symbol.
+        assert_eq!(run_program(program), Ok(vec![vec![sym!("Result")], vec![sym!("Result")], vec![]]));
+    }
+
+    #[test]
+    fn special_forms_keep_their_tuple_readings_and_declarations() {
+        let program = "
+            (: let Marker)
+            (: A Type) (: a A)
+            (: (f a) Declared)
+            (: f (-> A A))
+            !(get-type (let a a a))
+            !(get-type (f a))
+        ";
+        // A head with a data type still gives the tuple of its parts' types,
+        // and an expression's own declaration is still found.
+        assert_eq!(run_program(program), Ok(vec![
+            vec![expr!("Marker" "A" "A" "A"), sym!("A")],
+            vec![sym!("Declared"), sym!("A")],
+        ]));
+    }
+
+    #[test]
     fn argument_order_does_not_decide_typability() {
         // (F $b) is known only after the second argument binds $b. The call
         // is well typed in either order; an ill-typed call is still refused.

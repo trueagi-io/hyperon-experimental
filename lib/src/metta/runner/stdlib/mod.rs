@@ -152,6 +152,31 @@ mod tests {
     use hyperon_atom::gnd::number::Number::Integer;
 
     #[test]
+    fn type_reflection_does_not_run_effectful_indices() {
+        let runner = Metta::new(Some(EnvBuilder::test_env()));
+        runner.run(SExprParser::new("
+            !(bind! &counter (new-state 0))
+            (= (effect-index) (let $u (change-state! &counter (+ (get-state &counter) 1)) 2))
+            (: Refl (-> (: $x Number) (Equal $x $x)))
+            (: typed (-> (Equal 2 2) Bool))
+        ")).unwrap();
+
+        assert_eq!(runner.run(SExprParser::new("!(get-type (typed (Refl (effect-index))))")),
+            Ok(vec![vec![]]));
+        // The checker does not know the index's value, so it is unknown: one
+        // unknown, since the type names one value twice.
+        let reflected = runner.run(SExprParser::new("!(get-type (Refl (effect-index)))")).unwrap();
+        assert!(matches!(reflected[0].as_slice(), [Atom::Expression(typ)]
+            if matches!(typ.children(), [equal, left, right] if *equal == sym!("Equal")
+                && left.as_gnd::<crate::metta::types::ReceivedValue>().is_some() && left == right)),
+            "{:?}", reflected);
+        assert_eq!(runner.run(SExprParser::new("!(get-state &counter)")),
+            Ok(vec![vec![Atom::gnd(Integer(0))]]));
+        assert_eq!(runner.run(SExprParser::new("!(effect-index) !(get-state &counter)")),
+            Ok(vec![vec![Atom::gnd(Integer(2))], vec![Atom::gnd(Integer(1))]]));
+    }
+
+    #[test]
     fn type_search_limit_reaches_public_operations_and_goal_checks() {
         let runner = Metta::new(Some(EnvBuilder::test_env()));
         runner.run(SExprParser::new("(: a (F x)) (:< (F $x) (F (F $x))) (: f (-> (F (F x)) Ok)) (= (f $x) accepted) (: nested (F x)) (: tuple-head A) (: tuple-f (-> (A (F (F x))) Ok)) (= (tuple-f $x) tuple-accepted) !(pragma! max-type-depth 2)")).unwrap();
