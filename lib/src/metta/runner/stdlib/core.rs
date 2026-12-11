@@ -406,6 +406,16 @@ mod tests {
     }
 
     #[test]
+    fn metta_collapse_keeps_private_variables_apart() {
+        let program = "
+            (= (gate $x) (v $u $u))
+            (= (gate $x) (v $u $u))
+            !(let ((v $a $b) (v $c $d)) (collapse (gate ok)) (same (== $a $b) (== $c $d) (== $a $c)))
+        ";
+        assert_eq!(run_program(program), run_program("!(same True True False)"));
+    }
+
+    #[test]
     fn metta_case_empty() {
         let result = run_program("!(case Empty ( (ok ok) (Empty nok) ))");
         assert_eq!(result, Ok(vec![vec![expr!("nok")]]));

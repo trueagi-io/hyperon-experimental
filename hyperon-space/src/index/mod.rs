@@ -5,7 +5,7 @@ pub use trie::{ALLOW_DUPLICATION, NO_DUPLICATION, DuplicationStrategy, AllowDupl
 use trie::*;
 
 use hyperon_atom::*;
-use hyperon_atom::matcher::Bindings;
+use hyperon_atom::matcher::{Bindings, BindingsSet, VariableSet};
 use hyperon_macros::metta_const;
 
 use std::fmt::{Debug, Display};
@@ -210,6 +210,13 @@ impl<D: DuplicationStrategy> AtomIndex<D> {
     /// when exact matching matters.
     pub fn may_match_prefix(&self, prefix: &[PrefixKey<'_>]) -> bool {
         self.trie.may_match_prefix(prefix)
+    }
+
+    /// Query the index, retaining only the requested variables and their
+    /// dependencies before giving each answer its own local variables.
+    pub fn query_narrowed<T: VariableSet>(&self, atom: &Atom, vars: &T) -> BindingsSet {
+        let key = AtomIter::from_ref(atom).map(Self::atom_token_to_query_index_key);
+        self.trie.query_projected(key, |bindings| *bindings = bindings.narrow_vars(vars))
     }
 
     fn atom_token_to_query_index_key<'a>(token: AtomToken<'a>) -> QueryKey<'a> {
@@ -802,6 +809,25 @@ mod test {
         let actual: Vec<_> = index.query(&Atom::gnd(MatchAsX{})).collect();
         assert_eq_no_order!(actual, vec![bind!{ x: sym!("D") },
             bind!{ x: expr!("A" "B" "C") }]);
+    }
+
+    #[test]
+    fn atom_index_freshens_variables_in_each_answer() {
+        let mut index = AtomIndex::with_strategy(ALLOW_DUPLICATION);
+        index.insert(expr!("edge" ("local" x x)));
+        index.insert(expr!("edge" ("local" x x)));
+        let query = expr!("edge" result);
+        let result = VariableAtom::new("result");
+        let answers: Vec<_> = index.query(&query).map(|answer| answer.resolve(&result).unwrap()).collect();
+        assert_eq!(answers.len(), 2);
+        let variables: Vec<_> = answers.iter().map(|atom| {
+            let Atom::Expression(expr) = atom else { panic!("expected expression, got {atom}") };
+            let terms = expr.children();
+            assert_eq!(terms[1], terms[2]);
+            assert!(matches!(terms[1], Atom::Variable(_)));
+            &terms[1]
+        }).collect();
+        assert_ne!(variables[0], variables[1]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use hyperon_common::CachingMapper;
 use hyperon_common::holeyvec::HoleyVec;
 
 use std::hash::Hash;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Display};
 use std::borrow::Cow;
 
@@ -271,8 +271,28 @@ impl<D: DuplicationStrategy> AtomTrie<D> {
     /// Query trie using list of the [QueryKey] instances.
     #[inline]
     pub fn query<'a, I: Debug + Clone + Iterator<Item=QueryKey<'a>>>(&self, key: I) -> BindingsSet {
+        self.query_projected(key, |_| ())
+    }
+
+    pub(super) fn query_projected<'a, I, P>(&self, key: I, mut project: P) -> BindingsSet
+        where I: Debug + Clone + Iterator<Item=QueryKey<'a>>, P: FnMut(&mut Bindings),
+    {
         let mut mapper = CachingMapper::new(|v: &VariableAtom| v.clone().make_unique());
-        self.query_internal(self.root, key, &mut mapper)
+        let mut result = self.query_internal(self.root, key, &mut mapper);
+        for bindings in result.iter_mut() {
+            project(bindings);
+        }
+        if result.len() > 1 && !mapper.mapping().is_empty() {
+            // Trie prefixes need consistent names while matching. A completed
+            // answer, including every copy at a leaf, has its own scope.
+            // Only rename variables introduced from the index. A custom matcher
+            // can also return variables that were never renamed by this query.
+            let locals: HashSet<_> = mapper.mapping().values().collect();
+            for bindings in &mut result[1..] {
+                bindings.freshen_vars(|var| locals.contains(var));
+            }
+        }
+        result
     }
 
     pub(super) fn may_match_prefix(&self, prefix: &[PrefixKey<'_>]) -> bool {

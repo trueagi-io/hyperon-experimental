@@ -151,13 +151,8 @@ impl<D: DuplicationStrategy> GroundingSpace<D> {
     /// Executes simple `query` without sub-queries on the space.
     fn single_query(&self, query: &Atom) -> BindingsSet {
         log::debug!("GroundingSpace::single_query: {} query: {}", self, query);
-        let mut result = BindingsSet::empty();
         let query_vars: HashSet<&VariableAtom> = query.iter().filter_type::<&VariableAtom>().collect();
-        for bindings in self.index.query(query) {
-            let bindings = bindings.narrow_vars(&query_vars);
-            log::trace!("single_query: push result: {}", bindings);
-            result.push(bindings);
-        }
+        let result = self.index.query_narrowed(query, &query_vars);
         log::debug!("GroundinSpace::single_query: {} result: {}", self, result);
         result
     }
@@ -575,6 +570,86 @@ mod test {
         ]);
         let result = space.query(&expr!("R" b ("S" b)));
         assert_eq!(result, bind_set![]);
+    }
+
+    #[test]
+    fn test_query_answers_have_their_own_variables() {
+        // Two copies of one atom, and two atoms which name their variables alike.
+        for atoms in [vec![expr!("=" ("gate" x) ("v" u u)), expr!("=" ("gate" x) ("v" u u))],
+                      vec![expr!("=" ("gate" x) ("left" u u)), expr!("=" ("gate" x) ("right" u u))]] {
+            let space = GroundingSpace::from_vec(atoms);
+            let answers = space.subst(&expr!("=" ("gate" "ok") r), &expr!(r));
+            assert_eq!(answers.len(), 2);
+            let vars = |atom: &Atom| atom.iter().filter_type::<&VariableAtom>().cloned().collect::<HashSet<_>>();
+            assert!(vars(&answers[0]).is_disjoint(&vars(&answers[1])), "answers share a variable: {:?}", answers);
+        }
+    }
+
+    #[test]
+    fn test_query_answers_keep_the_query_variables() {
+        let space = GroundingSpace::from_vec(vec![
+            expr!("=" ("gate" x) ("v" x u)),
+            expr!("=" ("gate" x) ("v" x u)),
+        ]);
+        let answers: Vec<Bindings> = space.query(&expr!("=" ("gate" y) r)).into_iter().collect();
+        assert_eq!(answers.len(), 2);
+        let mut private = Vec::new();
+        for bindings in &answers {
+            let caller = bindings.resolve(&VariableAtom::new("y")).expect("missing caller binding");
+            assert_eq!(caller, expr!(y));
+            let fields = match bindings.resolve(&VariableAtom::new("r")) {
+                Some(Atom::Expression(expr)) => expr.children().to_vec(),
+                other => panic!("unexpected answer: {:?}", other),
+            };
+            assert_eq!(fields[1], caller);
+            assert_ne!(fields[2], caller);
+            assert!(!private.contains(&fields[2]), "answers share {}", fields[2]);
+            private.push(fields[2].clone());
+        }
+    }
+
+    #[test]
+    fn test_query_answers_keep_variables_from_custom_matchers() {
+        #[derive(Clone, Debug, PartialEq)]
+        struct ExternalRef(VariableAtom);
+
+        impl Display for ExternalRef {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "external-ref")
+            }
+        }
+
+        impl Grounded for ExternalRef {
+            fn type_(&self) -> Atom { rust_type_atom::<Self>() }
+
+            fn as_match(&self) -> Option<&dyn CustomMatch> { Some(self) }
+        }
+
+        impl CustomMatch for ExternalRef {
+            fn match_(&self, atom: &Atom) -> MatchResultIter {
+                if let Atom::Expression(expr) = atom {
+                    if let [tag, Atom::Variable(result)] = expr.children() {
+                        if *tag == sym!("read") {
+                            let value = Atom::expr([sym!("ref"), Atom::Variable(self.0.clone())]);
+                            return Box::new(std::iter::once(Bindings::new().add_var_binding(result, value).unwrap()));
+                        }
+                    }
+                }
+                Box::new(std::iter::empty())
+            }
+        }
+
+        let external = VariableAtom::new("u").make_unique();
+        let stored = expr!("scoped" {ExternalRef(external.clone())} ("local" u u));
+        let space = GroundingSpace::from_vec(vec![stored.clone(), stored]);
+        let answers = space.query(&expr!("scoped" ("read" shared) term));
+        assert_eq!(answers.len(), 2);
+        let expected = Atom::expr([sym!("ref"), Atom::Variable(external)]);
+        for answer in answers.iter() {
+            assert_eq!(answer.resolve(&VariableAtom::new("shared")), Some(expected.clone()));
+        }
+        let local = |answer: &Bindings| answer.resolve(&VariableAtom::new("term")).unwrap();
+        assert_ne!(local(&answers[0]), local(&answers[1]));
     }
 
     #[test]
