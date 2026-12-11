@@ -73,6 +73,16 @@ impl Space for ModuleSpace {
     fn query(&self, query: &Atom) -> BindingsSet {
         ModuleSpace::query(self, query)
     }
+    fn may_match_prefix(&self, prefix: &[hyperon_space::index::PrefixKey<'_>]) -> bool {
+        self.main.borrow().may_match_prefix(prefix) || self.deps.iter().any(|dep| {
+            let dep = dep.borrow();
+            // The complete query also consults each dependency's main
+            // space, with transitive dependencies listed separately.
+            dep.as_any().downcast_ref::<Self>().map_or(true, |module| {
+                module.main.borrow().may_match_prefix(prefix)
+            })
+        })
+    }
     fn atom_count(&self) -> Option<usize> {
         self.main.borrow().atom_count()
     }
@@ -105,6 +115,25 @@ mod test {
     use hyperon_atom::*;
     use crate::space::grounding::*;
     use super::*;
+
+    #[test]
+    fn fixed_prefix_tracks_the_equations_in_imported_spaces() {
+        use hyperon_space::index::PrefixKey::{StartExpr, Symbol};
+
+        let dep = DynSpace::new(ModuleSpace::new(GroundingSpace::new().into()));
+        let mut module = ModuleSpace::new(GroundingSpace::new().into());
+        module.add_dep(dep.clone());
+
+        let equal = sym!("=");
+        let head = sym!("F");
+        let prefix = [StartExpr(3), Symbol(&equal), StartExpr(2), Symbol(&head)];
+        let rule = expr!("=" ("F" "A") "B");
+        assert!(!module.may_match_prefix(&prefix));
+        dep.borrow_mut().add(rule.clone());
+        assert!(module.may_match_prefix(&prefix));
+        assert!(dep.borrow_mut().remove(&rule));
+        assert!(!module.may_match_prefix(&prefix));
+    }
 
     #[test]
     fn complex_query_two_subspaces() {

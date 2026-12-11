@@ -154,6 +154,14 @@ impl<'a> Iterator for AtomIter<'a> {
 /// Iterator over results of the query to the index.
 pub type QueryResult = Box<dyn Iterator<Item=Bindings>>;
 
+/// One token of a fixed prefix in the index's preorder encoding.
+pub enum PrefixKey<'a> {
+    /// An expression with the given number of children.
+    StartExpr(usize),
+    /// A fixed symbol in the expression.
+    Symbol(&'a Atom),
+}
+
 /// Atom index implementation, parameterized by [DuplicationStrategy].
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct AtomIndex<D: DuplicationStrategy = NoDuplication> {
@@ -193,6 +201,15 @@ impl<D: DuplicationStrategy> AtomIndex<D> {
         let key = AtomIter::from_ref(&atom)
             .map(|token| Self::atom_token_to_query_index_key(token));
         Box::new(self.trie.query(key).into_iter())
+    }
+
+    /// Returns false if no stored atom can unify with the supplied prefix.
+    ///
+    /// Wildcards and custom matchers can match more than the fixed keys,
+    /// so they leave the result undecided. A true result needs a query
+    /// when exact matching matters.
+    pub fn may_match_prefix(&self, prefix: &[PrefixKey<'_>]) -> bool {
+        self.trie.may_match_prefix(prefix)
     }
 
     fn atom_token_to_query_index_key<'a>(token: AtomToken<'a>) -> QueryKey<'a> {
@@ -235,6 +252,25 @@ mod test {
     use hyperon_atom::{expr, sym, bind};
     use hyperon_common::assert_eq_no_order;
     use std::fmt::{Debug, Display, Formatter};
+
+    #[test]
+    fn fixed_prefix_keeps_unifiable_candidates() {
+        use PrefixKey::{StartExpr, Symbol};
+
+        let mut index = AtomIndex::new();
+        let other_head = sym!("Other");
+        let equal = sym!("=");
+        let p = [StartExpr(3), Symbol(&equal), StartExpr(2), Symbol(&other_head)];
+        let rule = expr!("=" ("F" "A") "B");
+        index.insert(rule);
+        assert!(!index.may_match_prefix(&p));
+
+        let wildcard = expr!("=" (callee "A") "B");
+        index.insert(wildcard.clone());
+        assert!(index.may_match_prefix(&p));
+        assert!(index.remove(&wildcard));
+        assert!(!index.may_match_prefix(&p));
+    }
 
     #[derive(PartialEq, Clone, Debug)]
     struct Num(i64);

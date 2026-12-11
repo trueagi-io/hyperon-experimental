@@ -19,14 +19,15 @@
 //! of `%Undefined%` type can be matched with any type required.
 
 use super::*;
-use hyperon_atom::matcher::{Bindings, BindingsSet, apply_bindings_to_atom_move, atoms_are_equivalent};
-use hyperon_space::DynSpace;
+use hyperon_atom::matcher::{Bindings, BindingsSet, MatchResultIter, apply_bindings_to_atom_move, atoms_are_equivalent};
+use hyperon_space::{DynSpace, index::PrefixKey};
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Debug};
-use std::collections::HashSet;
 use itertools::Itertools;
 use hyperon_atom::gnd::number::Number;
-use std::cell::Cell;
 
 /// Default bound on the depth of subtype derivations: 0, which means no bound. The search for
 /// supertypes is bounded only when the user sets a bound, like the interpreter's stack depth.
@@ -162,56 +163,366 @@ impl Iterator for TypeClosure<'_> {
     }
 }
 
-fn check_arg_types(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom) -> () {
+fn check_arg_types(space: &DynSpace, actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom) -> () {
     if actual.len() != expected.len() {
         types.push(AtomType::error(fn_type_atom.clone(), Atom::expr([ERROR_SYMBOL, atom.clone(), INCORRECT_NUMBER_OF_ARGUMENTS_SYMBOL])));
     } else {
-        check_arg_types_internal(actual, meta, expected, Bindings::new(), types, fn_type_atom, atom, ret_typ, actual.len());
+        check_arg_types_internal(space, actual, meta, expected, Bindings::new(), Vec::new(), types, fn_type_atom, atom, ret_typ, actual.len());
     }
 }
 
-fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expected: &[Atom], bindings: Bindings, types: &mut Vec<AtomType>, fn_type_atom: &Atom, atom: &Atom, ret_typ: &Atom, start_len: usize) -> () {
+fn has_variable(typ: &Atom) -> bool {
+    match typ {
+        Atom::Variable(_) => true,
+        Atom::Expression(expr) => expr.children().iter().any(has_variable),
+        _ => false,
+    }
+}
+
+fn resolve_type<'a>(typ: &'a Atom, bindings: &Bindings) -> Cow<'a, Atom> {
+    fn has_bound_variable(typ: &Atom, bindings: &Bindings) -> bool {
+        match typ {
+            Atom::Variable(v) => bindings.contains_var(v),
+            Atom::Expression(expr) => expr.children().iter().any(|child| has_bound_variable(child, bindings)),
+            _ => false,
+        }
+    }
+
+    if bindings.is_empty() || !has_bound_variable(typ, bindings) {
+        Cow::Borrowed(typ)
+    } else {
+        Cow::Owned(apply_bindings_to_atom_move(typ.clone(), bindings))
+    }
+}
+
+fn may_have_equation(space: &DynSpace, head: &Atom, size: usize) -> bool {
+    if !matches!(head, Atom::Symbol(_)) {
+        return true;
+    }
+    space.borrow().may_match_prefix(&[
+        PrefixKey::StartExpr(3),
+        PrefixKey::Symbol(&EQUAL_SYMBOL),
+        PrefixKey::StartExpr(size),
+        PrefixKey::Symbol(head),
+    ])
+}
+
+/// Whether a type is a call that conversion could reduce once its variables
+/// are bound: of a grounded operation or of a function with equations.
+fn open_call(space: &DynSpace, typ: &Atom) -> bool {
+    let Atom::Expression(expr) = typ else { return false };
+    let Some(head) = expr.children().first() else { return false };
+    if !has_variable(typ) {
+        return false;
+    }
+    if matches!(head, Atom::Grounded(op) if op.as_grounded().as_execute().is_some())
+        || super::interpreter::is_embedded_op(typ) {
+        return true;
+    }
+    if !may_have_equation(space, head, expr.children().len()) {
+        return false;
+    }
+    // A subexpression can reduce before an equation matches the call. For
+    // example, (F (+ 1 1) $b) can use an equation for (F 2 True) once $b
+    // is known. Probe with those positions open, without evaluating them.
+    let pattern = if expr.is_plain() {
+        typ.clone()
+    } else {
+        Atom::expr(expr.children().iter().map(|child| match child {
+            Atom::Expression(_) => Atom::Variable(VariableAtom::new("arg").make_unique()),
+            _ => child.clone(),
+        }).collect::<Vec<_>>())
+    };
+    !space.borrow().query(&Atom::expr([EQUAL_SYMBOL, pattern,
+        Atom::Variable(VariableAtom::new("result").make_unique())])).is_empty()
+}
+
+/// Whether a part of a type is a call that conversion could reduce once its
+/// variables are bound. Matching alone does not depend on the order of the
+/// arguments.
+pub(crate) fn open_by_conversion(space: &DynSpace, typ: &Atom) -> bool {
+    open_call(space, typ) || match typ {
+        Atom::Expression(expr) => expr.children().iter().any(|child| open_by_conversion(space, child)),
+        _ => false,
+    }
+}
+
+/// An equality between an argument's type and its parameter's type that
+/// conversion cannot decide yet, because a call in them still waits for
+/// variables that later arguments may bind. `position` is the argument's
+/// place in the call, from 1, and `parameter`, `argument` and `at` are the
+/// whole types and the bindings as they stood when it was checked, which an
+/// error reports.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pending {
+    pub(crate) position: usize,
+    pub(crate) formal: Atom,
+    pub(crate) actual: Atom,
+    pub(crate) parameter: Atom,
+    pub(crate) argument: Atom,
+    pub(crate) at: Bindings,
+}
+
+type TypeComparison<'a> = dyn Fn(&Atom, &Atom, &Bindings) -> Option<MatchResultIter> + 'a;
+type TypeMatch = (Bindings, Vec<Pending>);
+type TypeMatches = itertools::Either<
+    std::iter::Map<std::iter::Flatten<std::option::IntoIter<MatchResultIter>>, fn(Bindings) -> TypeMatch>,
+    std::vec::IntoIter<TypeMatch>,
+>;
+
+/// A syntactic match need only wait if another comparison can supply one
+/// of its indices. The other parameter types may refer to a shared index
+/// directly or through an alias established by an earlier argument.
+fn has_shared_index(formal: &Atom, bindings: &Bindings, remaining: &[Atom], pending: &[Pending]) -> bool {
+    let formal = resolve_type(formal, bindings);
+    let indices: HashSet<_> = formal.iter().filter_type::<&VariableAtom>().collect();
+    if indices.is_empty() {
+        return false;
+    }
+    fn refers_to(typ: &Atom, indices: &HashSet<&VariableAtom>, bindings: &Bindings) -> bool {
+        match typ {
+            Atom::Variable(var) => indices.contains(var) || (bindings.contains_var(var)
+                && bindings.resolve(var).is_some_and(|atom| {
+                    atom.iter().filter_type::<&VariableAtom>().any(|v| indices.contains(v))
+                })),
+            Atom::Expression(expr) => expr.children().iter().any(|child| refers_to(child, indices, bindings)),
+            _ => false,
+        }
+    }
+    remaining.iter().chain(pending.iter().flat_map(|p| [&p.formal, &p.actual]))
+        .any(|typ| refers_to(typ, &indices, bindings))
+}
+
+/// The ways to match an argument, with any equalities that depend on a
+/// variable from another argument. Unification may bind variables in a type
+/// constructor. A computed type can have the same value at different
+/// indices, so matching its syntax must wait until other constraints have
+/// had a chance to determine its indices.
+pub(crate) fn match_with_pending(space: &DynSpace, actual: &Atom, formal: &Atom, bindings: &Bindings,
+        position: usize, remaining: &[Atom], pending: &[Pending], direct: &TypeComparison<'_>) -> impl Iterator<Item=TypeMatch> {
+    let more_constraints = || (!remaining.is_empty() || !pending.is_empty()) &&
+        (has_variable(actual) || has_shared_index(formal, bindings, remaining, pending));
+    match_parts_with_pending(space, actual, formal, bindings, position, (formal, actual, bindings), &more_constraints, direct)
+}
+
+fn match_parts_with_pending(space: &DynSpace, actual: &Atom, formal: &Atom, bindings: &Bindings,
+        position: usize, whole: (&Atom, &Atom, &Bindings), more_constraints: &dyn Fn() -> bool, direct: &TypeComparison<'_>) -> TypeMatches {
+    use itertools::Either;
+    let matched = direct(actual, formal, bindings);
+    let without_pending: fn(Bindings) -> TypeMatch = |b| (b, Vec::new());
+    // A whole-type variable can still be bound directly. Postpone choices
+    // of variables *inside* computations that are compared with one another.
+    let may_bind_index = matched.is_some()
+        && matches!((formal, actual), (Atom::Expression(_), Atom::Expression(_)))
+        && (has_variable(formal) || has_variable(actual)) && formal != actual
+        && more_constraints();
+    if CONVERTING.with(Cell::get) || (matched.is_some() && !may_bind_index) {
+        return Either::Left(matched.into_iter().flatten().map(without_pending));
+    }
+
+    let formal_now = resolve_type(formal, bindings);
+    let actual_now = resolve_type(actual, bindings);
+    let postpone = || vec![(bindings.clone(), vec![Pending {
+        position,
+        formal: formal.clone(),
+        actual: actual.clone(),
+        parameter: apply_bindings_to_atom_move(whole.0.clone(), whole.2),
+        argument: apply_bindings_to_atom_move(whole.1.clone(), whole.2),
+        at: whole.2.clone(),
+    }])];
+    let deferred = if formal_now == actual_now {
+        None
+    } else if open_call(space, &formal_now) || open_call(space, &actual_now) {
+        Some(postpone())
+    } else if let (Atom::Expression(f), Atom::Expression(a)) = (formal_now.as_ref(), actual_now.as_ref()) {
+        if f.children().len() == a.children().len()
+                && f.children().iter().chain(a.children()).any(|child| open_by_conversion(space, child)) {
+            let mut ways = vec![(bindings.clone(), Vec::new())];
+            for (formal, actual) in f.children().iter().zip(a.children()) {
+                ways = ways.into_iter().flat_map(|(b, pending)| {
+                    match_parts_with_pending(space, actual, formal, &b, position, whole, &|| true, direct)
+                        .map(move |(b, more)| (b, pending.iter().cloned().chain(more).collect()))
+                }).collect();
+                if ways.is_empty() {
+                    break;
+                }
+            }
+            // Conversion of a closed side can expose a different outer
+            // shape. Keep that whole comparison available when splitting
+            // the written shapes would discard a match.
+            Some(if ways.is_empty() && matched.is_some() { postpone() } else { ways })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match deferred {
+        Some(ways) => Either::Right(ways.into_iter()),
+        None => Either::Left(matched.into_iter().flatten().map(without_pending)),
+    }
+}
+
+/// Partition unresolved comparisons by the variables they can bind. Solve
+/// independent groups once each instead of visiting them in every order.
+fn pending_groups(pending: Vec<Pending>, bindings: &Bindings) -> Vec<Vec<Pending>> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+
+    let mut parent: Vec<_> = (0..pending.len()).collect();
+    let mut owners = HashMap::new();
+    for (i, equality) in pending.iter().enumerate() {
+        let formal = resolve_type(&equality.formal, bindings);
+        let actual = resolve_type(&equality.actual, bindings);
+        let variables = formal.iter().filter_type::<&VariableAtom>()
+            .chain(actual.iter().filter_type::<&VariableAtom>());
+        for var in variables {
+            let other = *owners.entry(var.clone()).or_insert(i);
+            let current = root(&mut parent, i);
+            parent[current] = root(&mut parent, other);
+        }
+    }
+
+    let mut groups = vec![Vec::new(); pending.len()];
+    for (i, equality) in pending.into_iter().enumerate() {
+        groups[root(&mut parent, i)].push(equality);
+    }
+    groups.into_iter().filter(|group| !group.is_empty()).collect()
+}
+
+type SolvedEquality = Result<Bindings, (Pending, Bindings)>;
+
+/// Resolve each group's equalities once all the arguments have contributed
+/// their constraints. Independent groups cannot constrain one another.
+pub(crate) fn solve_pending(space: &DynSpace, pending: Vec<Pending>, bindings: Bindings,
+        direct: &TypeComparison<'_>) -> Vec<SolvedEquality> {
+    if pending.len() < 2 {
+        return solve_group(space, pending, bindings, direct);
+    }
+
+    let groups = pending_groups(pending, &bindings);
+    let mut solutions = vec![Ok(bindings)];
+    for group in groups {
+        solutions = solutions.into_iter().flat_map(|solution| match solution {
+            Ok(b) => solve_group(space, group.clone(), b, direct),
+            Err(error) => vec![Err(error)],
+        }).collect();
+    }
+    solutions
+}
+
+fn solve_group(space: &DynSpace, pending: Vec<Pending>, bindings: Bindings,
+        direct: &TypeComparison<'_>) -> Vec<SolvedEquality> {
+    for (i, equality) in pending.iter().enumerate() {
+        let whole = (&equality.parameter, &equality.argument, &equality.at);
+        let ways: Vec<_> = match_parts_with_pending(space, &equality.actual, &equality.formal, &bindings, equality.position, whole, &|| pending.len() > 1, direct).collect();
+        let unchanged = matches!(ways.as_slice(), [(b, left)] if *b == bindings && left.as_slice() == std::slice::from_ref(equality));
+        if unchanged {
+            continue;
+        }
+        if ways.is_empty() {
+            return vec![Err((equality.clone(), bindings))];
+        }
+        let rest: Vec<Pending> = pending.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.clone()).collect();
+        return ways.into_iter()
+            .flat_map(|(b, more)| solve_pending(space, rest.iter().cloned().chain(more).collect(), b, direct))
+            .collect();
+    }
+    let Some(open) = pending.first() else {
+        return vec![Ok(bindings)];
+    };
+
+    // No constraint could supply more information by conversion. Keep the
+    // existing syntactic matches for open types, trying each as a possible
+    // source of bindings so the written argument order cannot choose one.
+    let mut solutions = Vec::new();
+    for (i, equality) in pending.iter().enumerate() {
+        if let Some(matches) = direct(&equality.actual, &equality.formal, &bindings) {
+            let rest: Vec<_> = pending.iter().enumerate().filter(|(j, _)| *j != i)
+                .map(|(_, p)| p.clone()).collect();
+            for matched in matches {
+                for solution in solve_pending(space, rest.clone(), matched, direct) {
+                    if solution.is_ok() && !solutions.contains(&solution) {
+                        solutions.push(solution);
+                    }
+                }
+            }
+        }
+    }
+    if solutions.is_empty() {
+        vec![Err((open.clone(), bindings))]
+    } else {
+        solutions
+    }
+}
+
+fn bad_arg_type(atom: &Atom, position: usize, formal: Atom, actual: Atom) -> Atom {
+    Atom::expr([ERROR_SYMBOL, atom.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(position as i64)), formal, actual])])
+}
+
+/// Whether a call is well typed, and how, does not depend on where each
+/// argument stands: an equality a later argument may decide waits for it, and
+/// the call's typings are those for which every equality then holds.
+fn check_arg_types_internal(space: &DynSpace, actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expected: &[Atom], bindings: Bindings, pending: Vec<Pending>, types: &mut Vec<AtomType>, fn_type_atom: &Atom, atom: &Atom, ret_typ: &Atom, start_len: usize) -> () {
     log::trace!("check_arg_types: actual: {}, expected: {}",
         actual.iter().format_with(", ", |v, f| f(&format_args!("{}", v.iter().format(", ")))),
         expected.iter().format(", "));
+    let direct = |actual: &Atom, formal: &Atom, bindings: &Bindings| {
+        match_types_with_conversion(space, actual, formal, bindings, match_reducted_types, &accepts_any_argument)
+    };
 
     match (actual, meta, expected) {
         ([actual, actual_tail @ ..], [meta, meta_tail @ ..], [expected, expected_tail @ ..]) => {
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
                 || meta.contains(expected);
+            let position = start_len - actual_tail.len();
+            if undefined_or_meta {
+                check_arg_types_internal(space, actual_tail, meta_tail, expected_tail, bindings, pending, types, fn_type_atom, atom, ret_typ, start_len);
+                return;
+            }
             // Error records carry the failing function's type, not a type of
-            // the argument. Preserve errors when no valid type remains, while
-            // leaving unchecked and matching meta-type parameters unchanged.
-            if !undefined_or_meta && actual.iter().all(AtomType::is_error) {
+            // the argument. Preserve errors when no valid type remains.
+            if actual.iter().all(AtomType::is_error) {
                 types.extend(actual.iter().cloned());
                 return;
             }
-            let matches: &mut dyn Iterator<Item=Bindings> = if undefined_or_meta {
-                &mut std::iter::once(bindings.clone())
-            } else {
-                &mut actual.into_iter()
-                    .filter(|typ| typ.is_valid())
-                    .flat_map(|typ| match_reducted_types(typ.as_atom(), expected))
-                    .flat_map(|b| b.merge(&bindings))
-            };
-            let mut matches = matches.peekable();
+
+            let mut matches = actual.iter()
+                .filter(|typ| typ.is_valid())
+                .flat_map(|typ| match_with_pending(space, typ.as_atom(), expected, &bindings, position, expected_tail, &pending, &direct))
+                .peekable();
             if matches.peek().is_none() {
-                let idx = (start_len - actual_tail.len()) as i64;
                 for typ in actual.iter().filter(|typ| typ.is_valid()) {
                     let expected = apply_bindings_to_atom_move(expected.clone(), &bindings);
-                    let error = Atom::expr([ERROR_SYMBOL, atom.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(idx)), expected, typ.as_atom().clone()])]);
-                    types.push(AtomType::error(fn_type_atom.clone(), error));
+                    types.push(AtomType::error(fn_type_atom.clone(), bad_arg_type(atom, position, expected, typ.as_atom().clone())));
                 }
             } else {
-                for b in matches {
-                    check_arg_types_internal(actual_tail, meta_tail, expected_tail, b, types, fn_type_atom, atom, ret_typ, start_len);
+                for (b, more) in matches {
+                    let mut next = pending.clone();
+                    next.extend(more);
+                    check_arg_types_internal(space, actual_tail, meta_tail, expected_tail, b, next, types, fn_type_atom, atom, ret_typ, start_len);
                 }
             }
         },
         ([], [], []) => {
-            let typ = AtomType::application(apply_bindings_to_atom_move(ret_typ.clone(), &bindings));
-            types.push(typ);
+            if pending.is_empty() {
+                types.push(AtomType::application(apply_bindings_to_atom_move(ret_typ.clone(), &bindings)));
+                return;
+            }
+            for solved in solve_pending(space, pending, bindings, &direct) {
+                match solved {
+                    Ok(b) => types.push(AtomType::application(apply_bindings_to_atom_move(ret_typ.clone(), &b))),
+                    Err((open, _)) => {
+                        types.push(AtomType::error(fn_type_atom.clone(), bad_arg_type(atom, open.position, open.parameter, open.argument)));
+                    },
+                }
+            }
         },
         _ => unreachable!(),
     };
@@ -700,14 +1011,14 @@ impl<'a> ExprTypeInfoBuilder<'a> {
 // This is a tricky logic. To simplify it we could  separate tuple and
 // function application using separate Atom types. Or use an embedded atom
 // to designate function application.
-fn get_application_types(atom: &Atom, expr: &ExpressionAtom, type_info: ExprTypeInfo) -> Vec<AtomType> {
+fn get_application_types(space: &DynSpace, atom: &Atom, expr: &ExpressionAtom, type_info: ExprTypeInfo) -> Vec<AtomType> {
     let args = get_args(expr);
     let meta_arg_types: Vec<Vec<Atom>> = args.iter().map(|a| vec![get_meta_type(a), ATOM_TYPE_ATOM]).collect();
     let mut types = Vec::with_capacity(type_info.op_func_types.len());
     for fn_type in type_info.op_func_types.into_iter() {
         let (expected, ret_typ) = get_arg_types(&fn_type);
         let fn_type_atom = fn_type.as_atom();
-        check_arg_types(&type_info.arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom);
+        check_arg_types(space, &type_info.arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom);
     }
     log::trace!("get_application_types: function application {} types {}", atom, types.iter().format(", "));
     types
@@ -814,7 +1125,7 @@ impl Iterator for ExpressionTypes<'_> {
                             let type_info = self.type_info.take().expect("expression type info");
                             match type_info.finish() {
                                 Ok(type_info) => {
-                                    let applications = get_application_types(&self.atom, &self.expr, type_info);
+                                    let applications = get_application_types(self.space, &self.atom, &self.expr, type_info);
                                     self.stage = ExpressionTypeStage::Applications(applications.into_iter());
                                 },
                                 Err(errors) => {
@@ -877,6 +1188,165 @@ fn has_undefined_type(atom: &Atom) -> bool {
     atom.iter().any(|atom| *atom == ATOM_TYPE_UNDEFINED)
 }
 
+const CONVERSION_STEPS: usize = 100_000;
+
+thread_local! {
+    static CONVERTING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ConversionScope;
+
+impl Drop for ConversionScope {
+    fn drop(&mut self) {
+        CONVERTING.with(|state| state.set(false));
+    }
+}
+
+/// A parameter of type `Atom` or `%Undefined%` accepts any argument.
+fn accepts_any_argument(_actual: &Atom, formal: &Atom) -> bool {
+    *formal == ATOM_TYPE_UNDEFINED || *formal == ATOM_TYPE_ATOM
+}
+
+/// Preserve each check's syntactic matching policy, including its treatment
+/// of unknown types. Only a failed comparison asks for normal forms.
+/// `accepts` is the check's rule for the types it accepts without matching,
+/// such as `Atom`: the check applies it to the types as written, and
+/// conversion to their normal forms, so a type which computes to `Atom` is
+/// accepted as `Atom` is.
+pub(crate) fn match_types_with_conversion(
+    space: &DynSpace,
+    left: &Atom,
+    right: &Atom,
+    bindings: &Bindings,
+    match_syntax: fn(&Atom, &Atom) -> MatchResultIter,
+    accepts: &dyn Fn(&Atom, &Atom) -> bool,
+) -> Option<MatchResultIter> {
+    let match_under_bindings = |left, right| {
+        let mut candidates = match_syntax(left, right);
+        if bindings.is_empty() {
+            let mut candidates = candidates.peekable();
+            candidates.peek()?;
+            return Some(Box::new(candidates) as MatchResultIter);
+        }
+
+        // A failed or single-candidate comparison can use the bindings by
+        // reference. Keep later merges lazy, as they can call custom matchers.
+        while let Some(candidate) = candidates.next() {
+            let first = candidate.merge(bindings);
+            if first.is_empty() {
+                continue;
+            }
+            if candidates.size_hint().1 == Some(0) {
+                return Some(Box::new(first.into_iter()) as MatchResultIter);
+            }
+            let bindings = bindings.clone();
+            let rest = candidates.flat_map(move |candidate| candidate.merge(&bindings));
+            return Some(Box::new(first.into_iter().chain(rest)) as MatchResultIter);
+        }
+        None
+    };
+    if let Some(matched) = match_under_bindings(left, right) {
+        return Some(matched);
+    }
+    if CONVERTING.with(Cell::get)
+        || (!matches!(left, Atom::Expression(_) | Atom::Variable(_))
+            && !matches!(right, Atom::Expression(_) | Atom::Variable(_))) {
+        return None;
+    }
+    let left_normal = reduce_type(space, &apply_bindings_to_atom_move(left.clone(), bindings));
+    let right_normal = reduce_type(space, &apply_bindings_to_atom_move(right.clone(), bindings));
+    if *left == left_normal && *right == right_normal {
+        None
+    } else if accepts(&left_normal, &right_normal) {
+        Some(Box::new(std::iter::once(bindings.clone())))
+    } else {
+        match_under_bindings(&left_normal, &right_normal)
+    }
+}
+
+/// Evaluate each largest part of the type which has no variables. A part with
+/// variables is left as written, because its value depends on what the
+/// variables become. A part also stays as written when its evaluation gives
+/// no answer, several answers, an error, or runs out of fuel; its own parts
+/// are then reduced in the same way, except its head and the arguments which
+/// the head may hold, which stay as written.
+fn reduce_type(space: &DynSpace, typ: &Atom) -> Atom {
+    if !matches!(typ, Atom::Expression(expr) if !expr.children().is_empty())
+        || CONVERTING.with(|state| state.replace(true)) {
+        return typ.clone();
+    }
+    let _scope = ConversionScope;
+    reduce_type_parts(space, typ)
+}
+
+fn reduce_type_parts(space: &DynSpace, typ: &Atom) -> Atom {
+    let Atom::Expression(expr) = typ else {
+        return typ.clone();
+    };
+    if expr.children().is_empty() {
+        return typ.clone();
+    }
+    if !typ.iter().any(|atom| matches!(atom, Atom::Variable(_))) {
+        let evaluate = Atom::expr([METTA_SYMBOL, typ.clone(), ATOM_TYPE_UNDEFINED, Atom::gnd(space.clone())]);
+        let answers = super::interpreter::interpret_conversion(space.clone(), &evaluate, CONVERSION_STEPS);
+        if let Some([answer]) = answers.as_deref() {
+            if *answer != EMPTY_SYMBOL && !atom_is_error(answer) {
+                return answer.clone();
+            }
+        }
+    }
+    // The parts are reduced as an application of the head receives them: the
+    // head, and each argument which it may hold, stay as written. Only an
+    // argument with an application without variables can change, so the
+    // head's types are looked up only where an argument has one.
+    let children = expr.children();
+    if !children[1..].iter().any(has_closed_application) {
+        return typ.clone();
+    }
+    let holds = held_positions(space, expr);
+    Atom::expr(children.iter().enumerate()
+        .map(|(position, child)| if position == 0 || holds(position) {
+            child.clone()
+        } else {
+            reduce_type_parts(space, child)
+        })
+        .collect::<Vec<_>>())
+}
+
+/// Whether an atom is or has an application without variables, the only
+/// part which conversion evaluates.
+fn has_closed_application(atom: &Atom) -> bool {
+    match atom {
+        Atom::Expression(expr) if !expr.children().is_empty() =>
+            !atom.iter().any(|atom| matches!(atom, Atom::Variable(_)))
+                || expr.children().iter().any(has_closed_application),
+        _ => false,
+    }
+}
+
+/// Which argument positions of a non-empty expression its head may hold as
+/// written: every one, for a head which is a variable, or an expression or
+/// grounded atom of no known function type, which may stand for a
+/// constructor which holds all of them, and otherwise each one which a
+/// function type of the head, of the expression's arity, gives the type
+/// `Atom` or `Expression`.
+fn held_positions(space: &DynSpace, expr: &ExpressionAtom) -> impl Fn(usize) -> bool {
+    let children = expr.children();
+    let arity = children.len();
+    let head = &children[0];
+    let fn_types: Vec<Atom> = match head {
+        Atom::Variable(_) => Vec::new(),
+        _ if *head == ARROW_SYMBOL => Vec::new(),
+        _ => get_atom_types(space, head).into_iter().filter(AtomType::is_valid)
+            .map(AtomType::into_atom).filter(is_func).collect(),
+    };
+    let unknown_head = matches!(head, Atom::Variable(_))
+        || (*head != ARROW_SYMBOL && !matches!(head, Atom::Symbol(_)) && fn_types.is_empty());
+    move |position: usize| unknown_head || fn_types.iter().any(|typ| matches!(typ, Atom::Expression(fn_type)
+        if fn_type.children().len() == arity + 1
+            && [ATOM_TYPE_ATOM, ATOM_TYPE_EXPRESSION].contains(&fn_type.children()[position])))
+}
+
 fn replace_undefined_types(atom: &Atom) -> Atom {
     // Unresolved variables remain ordinary variables in inferred types and
     // diagnostics. Replacing them by independent %Undefined% occurrences
@@ -918,7 +1388,10 @@ pub fn try_check_type(space: &DynSpace, atom: &Atom, typ: &Atom) -> Result<bool,
     if check_meta_type(atom, typ) { return Ok(true); }
     for actual in iter_atom_types(space, atom) {
         if actual.is_search_limit() { return Err(actual.into_error_unchecked()); }
-        if actual.is_valid() && match_reducted_types(&make_variables_unique(actual.into_atom()), typ).next().is_some() {
+        if actual.is_valid() && match_types_with_conversion(
+            space, &make_variables_unique(actual.into_atom()), typ, &Bindings::new(), match_reducted_types,
+            &|_, typ| check_meta_type(atom, typ)
+        ).is_some() {
             return Ok(true);
         }
     }
@@ -1064,6 +1537,163 @@ mod tests {
         assert!(check_type(&space, &i_like_music, &sym!("Statement")));
 
         assert!(check_type(&space, &expr!("do" "you" "like" "music"), &sym!("Quest")));
+    }
+
+    #[test]
+    fn computed_types_match_in_applications_and_casts() {
+        let space = metta_space("
+            (= (succ $n) (+ 1 $n))
+            (: two (Vec (succ 1)))
+            (: want-two (-> (Vec 2) Accepted))
+        ");
+        assert!(check_type(&space, &atom("two"), &atom("(Vec 2)")));
+        assert!(check_type(&space, &atom("(want-two two)"), &atom("Accepted")));
+        assert!(!check_type(&space, &atom("two"), &atom("(Vec 3)")));
+    }
+
+    #[test]
+    fn conversion_leaves_parts_with_variables_and_requires_one_normal_form() {
+        let space = metta_space("
+            (= (OnlyTrue True) Nat)
+            (= (Any $x) Nat)
+            (= (Choice) Nat)
+            (= (Choice) Bool)
+            (: zero Nat)
+            (: specialized (-> (OnlyTrue $n) Accepted))
+            (: uniform (-> (Any $n) Accepted))
+            (: ambiguous (-> (Choice) Accepted))
+        ");
+        assert!(!validate_atom(&space, &atom("(specialized zero)")));
+        // `(Any $n)` has no value before `$n` is known.
+        assert!(!validate_atom(&space, &atom("(uniform zero)")));
+        assert!(!validate_atom(&space, &atom("(ambiguous zero)")));
+    }
+
+    #[test]
+    fn conversion_reduces_the_closed_parts_of_a_type_with_variables() {
+        // A type with variables is not evaluated as a whole, but its closed
+        // parts are, also inside an argument which has variables itself.
+        let space = metta_space("
+            (: VecN (-> Type Number Type))
+            (: Pair (-> Type Number Type))
+            (: Box (-> Type Type))
+            (: v2 (VecN Bool 2))
+            (: bp (Box (Pair Bool 2)))
+            (: want-open (-> (VecN $t (+ 1 1)) Accepted))
+            (: want-nested (-> (Box (Pair $u (+ 1 1))) Accepted))
+        ");
+        assert!(validate_atom(&space, &atom("(want-open v2)")));
+        assert!(validate_atom(&space, &atom("(want-nested bp)")));
+    }
+
+    #[test]
+    fn conversion_keeps_the_arguments_a_type_holds() {
+        // A type whose evaluation has two results has its parts reduced, but
+        // not an argument its head holds, nor an argument of a variable head,
+        // which may stand for such a head: (Held (plus Z Z)) is not (Held Z).
+        let space = metta_space("
+            (: Nat Type)
+            (: Z Nat)
+            (: plus (-> Nat Nat Nat))
+            (= (plus Z $m) $m)
+            (: Held (-> Atom Type))
+            (= (Held $x) A)
+            (= (Held $x) B)
+            (: raw (Held (plus Z Z)))
+            (: held-z (Held Z))
+            (: want-z (-> (Held Z) Accepted))
+            (: take-family (-> ($F (plus Z Z)) Accepted))
+            (: S (-> Nat Nat))
+            (: pick-nat (-> Nat))
+            (= (pick-nat) Z)
+            (= (pick-nat) (S Z))
+            (= (held-head) Held)
+            (: raw-head ((held-head) (pick-nat)))
+            (: want-held-pick (-> (Held (pick-nat)) Accepted))
+            (: raw-head-plus ((held-head) (plus Z Z)))
+            (: want-held-plus (-> (Held (plus Z Z)) Accepted))
+        ");
+        assert!(!validate_atom(&space, &atom("(want-z raw)")));
+        assert!(validate_atom(&space, &atom("(want-z held-z)")));
+        assert!(!validate_atom(&space, &atom("(take-family held-z)")));
+        assert!(validate_atom(&space, &atom("(take-family raw)")));
+        // Nor is the head reduced on its own: it decides which arguments are
+        // held.
+        assert!(!validate_atom(&space, &atom("(want-held-pick raw-head)")));
+        assert!(!validate_atom(&space, &atom("(want-held-plus raw-head-plus)")));
+    }
+
+    #[test]
+    fn type_comparison_merges_later_custom_matches_when_consumed() {
+        use std::rc::Rc;
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct Alternatives;
+
+        impl Display for Alternatives {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("Alternatives")
+            }
+        }
+
+        impl Grounded for Alternatives {
+            fn type_(&self) -> Atom { ATOM_TYPE_TYPE }
+            fn as_match(&self) -> Option<&dyn CustomMatch> { Some(self) }
+        }
+
+        impl CustomMatch for Alternatives {
+            fn match_(&self, _: &Atom) -> MatchResultIter {
+                Box::new([sym!("A"), sym!("B")].into_iter().map(|value| {
+                    Bindings::new().add_var_binding(VariableAtom::new("index"), value).unwrap()
+                }))
+            }
+        }
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct MatchAfterFirst(Rc<Cell<bool>>);
+
+        impl Display for MatchAfterFirst {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("MatchAfterFirst")
+            }
+        }
+
+        impl Grounded for MatchAfterFirst {
+            fn type_(&self) -> Atom { ATOM_TYPE_TYPE }
+            fn as_match(&self) -> Option<&dyn CustomMatch> { Some(self) }
+        }
+
+        impl CustomMatch for MatchAfterFirst {
+            fn match_(&self, atom: &Atom) -> MatchResultIter {
+                if *atom == sym!("A") || self.0.get() {
+                    Box::new(std::iter::once(Bindings::new()))
+                } else {
+                    Box::new(std::iter::empty())
+                }
+            }
+        }
+
+        let space = metta_space("");
+        let enabled = Rc::new(Cell::new(false));
+        let bindings = Bindings::new().add_var_binding(
+            VariableAtom::new("index"), Atom::gnd(MatchAfterFirst(enabled.clone()))).unwrap();
+        let mut matches = match_types_with_conversion(
+            &space, &Atom::gnd(Alternatives), &sym!("Test"), &bindings, matcher::match_atoms, &|_, _| false).unwrap();
+        assert!(matches.next().is_some());
+        enabled.set(true);
+        assert!(matches.next().is_some());
+        assert!(matches.next().is_none());
+    }
+
+    #[test]
+    fn conversion_keeps_types_with_invalid_arithmetic_or_unfinished_evaluation() {
+        let space = metta_space("(= (Loop) (Loop))");
+        let wide_result = atom("(Vec (/ -9223372036854775808 -1))");
+        assert_eq!(reduce_type(&space, &wide_result), atom("(Vec 9223372036854775808)"));
+        let divide_by_zero = atom("(Vec (% 1 0))");
+        assert_eq!(reduce_type(&space, &divide_by_zero), divide_by_zero);
+        let cycle = atom("(Loop)");
+        assert_eq!(reduce_type(&space, &cycle), cycle);
     }
 
     #[test]

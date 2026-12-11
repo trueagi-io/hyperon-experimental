@@ -235,6 +235,11 @@ Two special functions are not specified: `match_atoms` and `merge_bindings`.
 They will be specified in the following sections. For now one can rely on
 intuitive understanding how two-side unification and bindings merging works.
 
+Types are equal up to evaluation: two types which do not match as written
+are evaluated in the space, and they match if their results do. So
+`(VecN $t (+ 1 1))` matches `(VecN $t 2)` (see [reduce_type](#reduce-type-reduce_type)),
+and a type which evaluates to `Atom` matches any type, as `Atom` does.
+
 ### Evaluation
 
 #### Evaluate atom (metta)
@@ -298,7 +303,7 @@ if $types == [] and <the $atom has typings which are errors>:
     return [($e, $bindings) for $e in <the errors of those typings>]
 $no_match = []
 for $t in $types:
-    $matches = match_types($t, $type, $bindings):
+    $matches = match_types($t, $type, $space, $bindings):
     if $matches == []:
         $no_match += [$t]
     else:
@@ -312,6 +317,7 @@ return [((Error $atom (BadType $type $t)), $bindings) for $t in $no_match]
 Input:
 - $type1 - first type
 - $type2 - second type
+- $space - context atomspace
 - $bindings - current variable bindings
 
 Output:
@@ -323,7 +329,57 @@ if $type1 == %Undefined% or $type1 == Atom
 
 $type1 = <$type1 with each %Undefined% replaced by a fresh variable>
 $type2 = <$type2 with each %Undefined% replaced by a fresh variable>
-return [$b for $m in match_atoms($type1, $type2) for $b in merge($m, $bindings)]
+$matches = [ $b for $m in match_atoms($type1, $type2) for $b in merge_bindings($m, $bindings) ]
+if $matches != []:
+    return $matches
+
+# types are equal up to evaluation
+$reduced1 = reduce_type($type1, $space, $bindings)
+$reduced2 = reduce_type($type2, $space, $bindings)
+if $reduced1 == %Undefined% or $reduced1 == Atom
+    or $reduced2 == %Undefined% or $reduced2 == Atom:
+        return [$bindings]
+return [ $b for $m in match_atoms($reduced1, $reduced2) for $b in merge_bindings($m, $bindings) ]
+```
+
+#### Reduce type (reduce_type)
+
+A type which does not match as written is evaluated in the space part by part.
+A part with variables is left as written, because its value depends on what the
+variables become: with `(= (F $x) (if (== $x True) Nat Bool))`, `(F $b)` is not
+`Bool`, since `(F True)` is `Nat`. Each largest part without variables is
+evaluated as a whole. Only a deterministic evaluation counts. It runs the
+space's equations and the pure grounded operations of the standard library
+(arithmetic and comparison). A part whose evaluation calls another grounded
+operation, has several answers or only errors, or does not finish within a
+bound the implementation chooses, is left as written, and its own parts are
+reduced in the same way, except its head and the arguments which the head may
+hold, which stay as written: those of a parameter of type `Atom` or
+`Expression`, and every argument of a head which is a variable, or an
+expression or grounded atom of no known function type, which may stand for
+such a constructor.
+
+```
+Input:
+- $type - type to reduce
+- $space - context atomspace
+- $bindings - current variable bindings
+
+Output:
+- Atom
+
+$type = <$type with the values of $bindings applied>
+return reduce_parts($type, $space)
+
+reduce_parts($atom, $space):
+if not(<$atom is a non-empty expression>):
+    return $atom
+if <$atom has no variables>:
+    $answers = <evaluate $atom in $space as described above>
+    if len($answers) == 1 and $answers[0] != Empty and not($answers[0] ~ (Error ...)):
+        return $answers[0]
+# the head, and each argument which the head may hold, stay as written
+return <$atom with each other argument $c replaced by reduce_parts($c, $space)>
 ```
 
 `%Undefined%` is the unknown type at any depth: `(List %Undefined%)` matches
@@ -418,6 +474,23 @@ return $result
 
 #### Check if function type is applicable (check_if_function_type_is_applicable)
 
+Check each typing of the arguments against the corresponding parameter
+types. Matching the parts of a type constructor can bind its variables.
+An application such as `(F $b)` can compute the same type at different
+indices. Where other constraints can still determine its index, leave that
+equality pending, even when matching the written applications could choose
+an index immediately.
+
+After checking the arguments, resolve each pending equality as its
+variables become known. When no further equality can be decided by
+conversion, try each syntactic match that can supply bindings for the
+remaining comparisons in its group of shared variables. This keeps
+syntactically valid open types and the typings supported by different
+bindings from the arguments. It does not search for arbitrary inputs to
+a type-level function. Report an unresolved or incompatible equality at
+its original argument position. These checks do not change evaluation
+order.
+
 ```
 Input:
 - $atom - function call to check
@@ -433,22 +506,32 @@ if <number of arguments in $func_type> != <number of arguments in $atom>:
     return [Err((Error $atom IncorrectNumberOfArguments), $bindings)]
 
 $errors = []
-$results = [$bindings]
+$results = [($bindings, [])]
 for $idx in range(1, len($atom)):
     $arg = $atom[$idx]
     $next = []
     for $r in $results:
-        $check = check_argument_type($arg, $func_type[$idx], $space, $r)
+        $check = check_argument_type($arg, $func_type[$idx], $space, $r.bindings)
         for $c in $check:
             if $c ~ Err($t):
-                $errors += [(Error $atom (BadArgType ($idx - 1) $func_type[$idx] $t))]
-            if $c ~ Ok($b):
-                $next += [$b]
+                $errors += [(Error $atom (BadArgType $idx $func_type[$idx] $t))]
+            if $c ~ Ok($b, $pending):
+                # $pending: the equalities a later argument may decide
+                $next += [($b, $r.pending + $pending)]
     $results = $next
 
-$next = []
+# decide the pending equalities as the bindings now allow
+$resolved = []
 for $r in $results:
-    $matched = match_types($expected_type, $func_type.last, $r)
+    for $solution in solve_pending($r.pending, $r.bindings):
+        if $solution ~ Ok($b):
+            $resolved += [$b]
+        else:
+            $errors += [$solution.error]
+
+$next = []
+for $r in $resolved:
+    $matched = match_types($expected_type, $func_type.last, $space, $r)
     if matched == []:
         $errors += [(Error $atom (BadType $expected_type $func_type.last))]
     else:
@@ -471,16 +554,17 @@ Input:
 - $bindings - current variable bindings
 
 Output:
-- [Err(Type) | Ok(Bindings)]
+- [Err(Type) | Ok(Bindings, PendingEqualities)]
 
 $actual_types = <list of the types of the $argument from the $space>
 $result = []
 for $t in $actual_types:
-    $matched = match_types($expected_type, $t, $bindings)
+    $matches = <match $expected_type and $t under $bindings,
+                deferring dependent comparisons as described above>
     if $matches == []:
         $result += [Err($t)]
     else:
-        $result += [Ok($m) for $m in $matches]
+        $result += [Ok($b, $pending) for ($b, $pending) in $matches]
 return $result
 ```
 
