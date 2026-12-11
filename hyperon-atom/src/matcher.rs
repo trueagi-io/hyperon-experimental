@@ -790,8 +790,23 @@ impl Bindings {
             },
             _ => {},
         });
+        let mut touched = Vec::new();
         for var in &to_remove {
+            if let Some(&binding_id) = self.binding_by_var.get(var) {
+                touched.push(binding_id);
+            }
             self.remove_var_from_binding(var);
+        }
+        // A variable left with no value and no other variable equal to it
+        // is not bound: keep no entry for it.
+        for binding_id in touched {
+            let lone = self.bindings.get(binding_id)
+                .filter(|binding| binding.atom.is_none() && binding.count == 1)
+                .map(|binding| binding.var.clone());
+            if let Some(var) = lone {
+                self.binding_by_var.remove(&var);
+                self.bindings.remove(binding_id);
+            }
         }
         for binding in &mut self.bindings {
             match &mut binding.atom {
@@ -2075,6 +2090,18 @@ mod test {
     }
 
     #[test]
+    fn bindings_retain_drops_variable_left_alone() -> Result<(), &'static str> {
+        // $b was only equal to $a: once $a is dropped, $b is not bound.
+        let mut atom = expr!(b);
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("a"), &VariableAtom::new("b"))?;
+        bindings.apply_and_retain(&mut atom, |v| *v == VariableAtom::new("b"));
+        assert!(bindings.is_empty());
+        assert_eq!(atom, expr!(b));
+        Ok(())
+    }
+
+    #[test]
     fn bindings_retain_all() -> Result<(), &'static str> {
         let mut atom = expr!(a b);
         let mut bindings = Bindings::new()
@@ -2102,7 +2129,7 @@ mod test {
             .add_var_equality(&VariableAtom::new("a"), &VariableAtom::new("retained"))?
             .add_var_binding(&VariableAtom::new("b"), expr!((a)))?;
         bindings.apply_and_retain(&mut atom, |v| *v == VariableAtom::new("retained"));
-        assert_eq!(bindings, bind!{ retained: expr!(retained) });
+        assert!(bindings.is_empty());
         assert_eq!(atom, expr!((retained)));
         Ok(())
     }
