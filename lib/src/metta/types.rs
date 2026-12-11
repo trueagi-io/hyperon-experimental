@@ -210,11 +210,14 @@ fn may_have_equation(space: &DynSpace, head: &Atom, size: usize) -> bool {
 /// Whether a type is a call that conversion could reduce once its variables
 /// are bound: of a grounded operation or of a function with equations.
 fn open_call(space: &DynSpace, typ: &Atom) -> bool {
+    has_variable(typ) && may_compute(space, typ)
+}
+
+/// Whether a type is a call which may compute: of a grounded operation, or of
+/// a function with an equation which may apply to it.
+fn may_compute(space: &DynSpace, typ: &Atom) -> bool {
     let Atom::Expression(expr) = typ else { return false };
     let Some(head) = expr.children().first() else { return false };
-    if !has_variable(typ) {
-        return false;
-    }
     if matches!(head, Atom::Grounded(op) if op.as_grounded().as_execute().is_some())
         || super::interpreter::is_embedded_op(typ) {
         return true;
@@ -473,7 +476,8 @@ fn check_arg_types_internal(space: &DynSpace, actual: &[Vec<AtomType>], meta: &[
         actual.iter().format_with(", ", |v, f| f(&format_args!("{}", v.iter().format(", ")))),
         expected.iter().format(", "));
     let direct = |actual: &Atom, formal: &Atom, bindings: &Bindings| {
-        match_types_with_conversion(space, actual, formal, bindings, match_reducted_types, &accepts_any_argument)
+        match_types_with_conversion(space, actual, formal, bindings, match_reducted_types,
+            &|actual, formal| accepts_any_argument(space, actual, formal))
     };
 
     match (actual, meta, expected) {
@@ -1215,9 +1219,16 @@ impl Drop for ConversionScope {
     }
 }
 
-/// A parameter of type `Atom` or `%Undefined%` accepts any argument.
-fn accepts_any_argument(_actual: &Atom, formal: &Atom) -> bool {
+/// A parameter of type `Atom` or `%Undefined%` accepts any argument, and an
+/// argument of type `Atom` fits a parameter type which is known: not a
+/// variable, which takes Atom as its value by matching, not a narrower
+/// meta-type, whose kind the argument's type does not tell, and not a call
+/// which waits for a variable before it can compute.
+fn accepts_any_argument(space: &DynSpace, actual: &Atom, formal: &Atom) -> bool {
     *formal == ATOM_TYPE_UNDEFINED || *formal == ATOM_TYPE_ATOM
+        || (*actual == ATOM_TYPE_ATOM && !matches!(formal, Atom::Variable(_))
+            && ![ATOM_TYPE_SYMBOL, ATOM_TYPE_VARIABLE, ATOM_TYPE_EXPRESSION, ATOM_TYPE_GROUNDED].contains(formal)
+            && !open_call(space, formal))
 }
 
 /// Preserve each check's syntactic matching policy, including its treatment
@@ -1266,15 +1277,25 @@ pub(crate) fn match_types_with_conversion(
     if let Some(matched) = match_under_bindings(left, right) {
         return Some(matched);
     }
+    // A check's own rule applies to types which do not match: to them as
+    // written when they cannot compute, and otherwise to their normal forms.
+    // Inside a conversion, types are not normalized, so a call which may
+    // compute has no known form there.
+    let accepted = |left: &Atom, right: &Atom| accepts(left, right)
+        .then(|| Box::new(std::iter::once(bindings.clone())) as MatchResultIter);
     if CONVERTING.with(Cell::get)
         || (!matches!(left, Atom::Expression(_) | Atom::Variable(_))
             && !matches!(right, Atom::Expression(_) | Atom::Variable(_))) {
-        return None;
+        return if accepts(left, right) && !may_compute(space, left) && !may_compute(space, right) {
+            Some(Box::new(std::iter::once(bindings.clone())))
+        } else {
+            None
+        };
     }
     let left_normal = reduce_type(space, &apply_bindings_to_atom_move(left.clone(), bindings));
     let right_normal = reduce_type(space, &apply_bindings_to_atom_move(right.clone(), bindings));
     if *left == left_normal && *right == right_normal {
-        None
+        accepted(left, right)
     } else if accepts(&left_normal, &right_normal) {
         Some(Box::new(std::iter::once(bindings.clone())))
     } else {
@@ -2258,6 +2279,82 @@ mod tests {
         let types = get_atom_types(&space, &atom("(same (a b) c)"));
         assert_eq!(types.into_iter().filter(AtomType::is_valid).collect::<Vec<_>>(),
             vec![typ_app!(C)]);
+    }
+
+    #[test]
+    fn get_atom_types_function_call_argument_of_type_atom() {
+        // An argument of type Atom fits a parameter type which is known, but
+        // not a narrower meta-type, as when the call is interpreted. A
+        // parameter type which is a variable takes Atom as its value.
+        let space = metta_space("
+            (: a Atom)
+            (: f (-> Number R))
+            (: Box (-> Type Type))
+            (: box-number (Box Number))
+            (: g (-> (Box $t) $t R))
+            (: id (-> $t $t))
+            (: wrap (-> $t (Box $t)))
+            (: gnd (-> Grounded R))
+        ");
+        assert_eq!(get_atom_types(&space, &atom("(f a)")), vec![typ_app!(R)]);
+        assert_eq!(get_atom_types(&space, &atom("(g box-number a)")), vec![typ_app!(R)]);
+        assert_eq!(get_atom_types(&space, &atom("(wrap a)")), vec![typ_app!((Box Atom))]);
+        assert!(get_atom_types(&space, &atom("(gnd (id a))")).iter().all(AtomType::is_error));
+    }
+
+    #[test]
+    fn get_atom_types_atom_argument_and_computed_types() {
+        // A type which computes is judged by its normal form: an argument of
+        // type Atom does not fit a parameter type which computes to Grounded,
+        // an argument whose type computes to Atom fits Number, and a
+        // parameter type which waits for a variable is decided once it is set.
+        // A parameter type which cannot compute is known with its variables.
+        let space = metta_space("
+            (: DynG (-> Type))
+            (= (DynG) Grounded)
+            (: DynA (-> Type))
+            (= (DynA) Atom)
+            (= (Id $x) $x)
+            (: a Atom)
+            (: b (DynA))
+            (: Box (-> Type Type))
+            (: box-gnd (Box Grounded))
+            (: computed (-> (DynG) R))
+            (: num (-> Number R))
+            (: f (-> (Id $t) (Box $t) R))
+            (: List (-> Type Type))
+            (: lst-of (-> (List $t) (Box $t)))
+            (: g (-> (DynG) R))
+            (= (g $x) r)
+            (: To-A (-> R Type))
+            (= (To-A $x) A)
+            (: item (To-A (g a)))
+            (: take (-> A R))
+            (: DynT (-> Type Type))
+            (= (DynT A) Grounded)
+            (: g-stuck (-> (DynT B) R))
+            (= (g-stuck $x) r)
+            (: item-stuck (To-A (g-stuck a)))
+        ");
+        let refused = |text: &str| {
+            let types = get_atom_types(&space, &atom(text));
+            !types.is_empty() && types.iter().all(AtomType::is_error)
+        };
+        assert!(refused("(computed a)"));
+        assert_eq!(get_atom_types(&space, &atom("(num b)")), vec![typ_app!(R)]);
+        assert!(refused("(f a box-gnd)"));
+        // Types are not normalized inside a conversion, so there (DynG) is not
+        // known: (g a) is refused while the type of item is computed too.
+        assert!(refused("(g a)"));
+        assert!(refused("(take item)"));
+        // A call to which no equation applies, such as (DynT B), is known
+        // there as anywhere.
+        assert_eq!(get_atom_types(&space, &atom("(g-stuck a)")), vec![typ_app!(R)]);
+        assert_eq!(get_atom_types(&space, &atom("(take item-stuck)")), vec![typ_app!(R)]);
+        let boxed = get_atom_types(&space, &atom("(lst-of a)"));
+        assert!(matches!(boxed.as_slice(), [typ] if typ.is_valid()
+            && matches!(typ.as_atom(), Atom::Expression(e) if e.children()[0] == sym!("Box") && matches!(e.children()[1], Atom::Variable(_)))),
+            "{:?}", boxed);
     }
 
     #[test]
