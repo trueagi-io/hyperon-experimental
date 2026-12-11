@@ -1274,6 +1274,7 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                     log::debug!("interpret_expression: function type check: expr: {} type: {:?}", expr, res);
                     match res {
                         (Ok((op_type, mut ret_type)), bindings) => {
+                            let arg_types = evaluated_arg_types(&op_type, &bindings);
                             // TODO: it is a hack to prevent Expression working
                             // like Atom return type. On the one hand we could
                             // remove old code to prevent Atom results being
@@ -1292,7 +1293,7 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                             }
                             let reduced = Atom::Variable(VariableAtom::new("reduced").make_unique());
                             let result = Atom::Variable(VariableAtom::new("result").make_unique());
-                            return once((Atom::expr([CHAIN_SYMBOL, call_native!(interpret_function, Atom::expr([expr.clone(), op_type, expr_typ.clone(), space.clone()])), reduced.clone(),
+                            return once((Atom::expr([CHAIN_SYMBOL, call_native!(interpret_function, Atom::expr([expr.clone(), op_type, arg_types, expr_typ.clone(), space.clone()])), reduced.clone(),
                                 Atom::expr([CHAIN_SYMBOL, call_native!(metta_call, Atom::expr([reduced, ret_type, space.clone()])), result.clone(),
                                     return_atom(result)
                                 ])
@@ -1364,21 +1365,18 @@ fn interpret_tuple(args: Atom, bindings: Bindings) -> MettaResult {
 }
 
 fn interpret_function(args: Atom, bindings: Bindings) -> MettaResult {
-    let (atom, op_type, ret_type, space) = match_atom!{
-        args ~ [Atom::Expression(atom), Atom::Expression(op_type), ret_type, space]
+    let (atom, op_type, arg_types, ret_type, space) = match_atom!{
+        args ~ [Atom::Expression(atom), Atom::Expression(op_type), arg_types, ret_type, space]
             if space.as_gnd::<DynSpace>().is_some() &&
-                op_type.children().get(0) == Some(&ARROW_SYMBOL) => (atom, op_type, ret_type, space),
+                op_type.children().get(0) == Some(&ARROW_SYMBOL) => (atom, op_type, arg_types, ret_type, space),
         _ => {
-            let error = format!("expected args: ((: atom Expression) (: op_type Expression) ret_type space), found: {}", args);
+            let error = format!("expected args: ((: atom Expression) (: op_type Expression) arg_types ret_type space), found: {}", args);
             return once((return_atom(error_msg(call_native!(interpret_function, args), error)), bindings));
         }
     };
     let mut call = atom.clone().into_children();
     let head = call.remove(0);
     let args = call;
-    let mut arg_types: Vec<Atom> = op_type.children().into();
-    arg_types.remove(0);
-    let arg_types = Atom::expr(arg_types);
     let rop = Atom::Variable(VariableAtom::new("rop").make_unique());
     let rargs = Atom::Variable(VariableAtom::new("rargs").make_unique());
     let result = Atom::Variable(VariableAtom::new("result").make_unique());
@@ -1414,6 +1412,41 @@ fn check_if_function_type_is_applicable<'a>(expr: &'a Atom, op_type: &'a Atom, e
     assert_eq!(arg_types.next().unwrap(), &ARROW_SYMBOL);
     check_if_function_type_is_applicable_(expr, op_type, actual_args, arg_types,
         expected_type, space, bindings, Vec::new())
+}
+
+/// Marks an argument type that was an unresolved variable in the chosen
+/// function type. It may be bound during evaluation of the operator or an
+/// earlier argument, but that cannot turn the argument into quoted syntax.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InferredArgType;
+
+/// Compute the argument evaluation plan before substituting the bindings
+/// into the function type. Only a declared meta-type can hold an argument.
+fn evaluated_arg_types(op_type: &Atom, bindings: &Bindings) -> Atom {
+    let children = <&ExpressionAtom>::try_from(op_type).unwrap().children();
+    let (result_type, arg_types) = children[1..].split_last().unwrap();
+    let arg_types = arg_types.iter().map(|typ| {
+        match typ {
+            Atom::Variable(var) => match bindings.resolve(var) {
+                Some(typ) if is_meta_type(&typ) => ATOM_TYPE_UNDEFINED,
+                Some(Atom::Variable(_)) | None =>
+                    Atom::expr([Atom::value(InferredArgType), typ.clone()]),
+                _ => typ.clone(),
+            },
+            _ => typ.clone(),
+        }
+    });
+    Atom::expr(arg_types.chain(std::iter::once(result_type.clone())).collect::<Vec<Atom>>())
+}
+
+fn resolve_arg_evaluation_type(typ: Atom, bindings: &Bindings) -> Atom {
+    match_atom! {
+        typ ~ [tag, inferred] if tag.as_gnd::<InferredArgType>().is_some() => {
+            let inferred = apply_bindings_to_atom_move(inferred, bindings);
+            if is_meta_type(&inferred) { ATOM_TYPE_UNDEFINED } else { inferred }
+        },
+        _ => typ
+    }
 }
 
 fn is_meta_type(atom: &Atom) -> bool {
@@ -1537,6 +1570,7 @@ fn interpret_args(args_: Atom, bindings: Bindings) -> MettaResult {
     if args.children().is_empty() {
         once((return_atom(Atom::expr([Atom::sym("Ok"), Atom::Expression(args.clone())])), bindings))
     } else {
+        let types_head = resolve_arg_evaluation_type(types_head, &bindings);
         let mut args = args.into_children();
         let args_head = args.remove(0);
         let args_tail = args;

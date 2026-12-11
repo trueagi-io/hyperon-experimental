@@ -418,6 +418,74 @@ mod tests {
     }
 
     #[test]
+    fn metta_interpret_arguments_of_a_type_variable() {
+        // The type of cdr-atom's result sets the variable in the type of == to
+        // Expression, which does not hold the arguments.
+        assert_eq!(run_program("!(== (cdr-atom (1 2 3)) (cons-atom 2 (3)))"), Ok(vec![vec![Atom::gnd(Bool(true))]]));
+        assert_eq!(run_program("!(== (cdr-atom (1 2 3)) (cons-atom 1 (3)))"), Ok(vec![vec![Atom::gnd(Bool(false))]]));
+        let program = "
+            (: colour (-> Symbol))
+            (= (colour) red)
+            (= (colour) green)
+            (: pair (-> $t $t %Undefined%))
+            (: first (-> $t $t $t))
+            (= (first $a $b) $a)
+            !(assertEqualToResult (pair (colour) (colour))
+                ((pair red red) (pair red green) (pair green red) (pair green green)))
+            !(assertEqual (first (cdr-atom (1 2)) (cons-atom 3 ())) (2))
+            ; A meta-type the function type names still holds the argument.
+            (: held (-> Expression Bool))
+            (= (held $x) (== (quote $x) (quote (cdr-atom (1 2)))))
+            !(assertEqual (held (cdr-atom (1 2))) True)
+            ; The variable can stand for Atom inside the type of an argument.
+            (: Cons (-> $t (List $t) (List $t)))
+            (: Nil (List $t))
+            (: atoms (-> (List Atom) %Undefined%))
+            (= (atoms $x) (got $x))
+            (= (colours) blue)
+            !(assertEqual (atoms (Cons (colours) Nil)) (got (Cons blue Nil)))
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM]; 4]));
+    }
+
+    #[test]
+    fn metta_inferred_argument_types_do_not_hold_later_arguments() {
+        let program = "
+            (: value Expression)
+            (= (late-a) value)
+            (= (late-b) value)
+            (: see (-> $t $t %Undefined%))
+            (= (see $a $b) (quote (seen $a $b)))
+            ; Neither call has a statically known type. Evaluating the first
+            ; argument binds $t to Expression, without holding the second.
+            !(see (late-a) (late-b))
+            !(see (late-b) (late-a))
+            (= (late-number) 1)
+            (= (late-string) \"s\")
+            ; A concrete type learned in the same way still checks the value.
+            !(see (late-number) (late-string))
+        ";
+        let answer = expr!("quote" ("seen" "value" "value"));
+        assert_eq!(run_program(program), Ok(vec![
+            vec![answer.clone()],
+            vec![answer],
+            vec![expr!("Error" {Str::from_str("s")} ("BadType" "Number" "String"))],
+        ]));
+    }
+
+    #[test]
+    fn metta_caller_instantiated_argument_type_does_not_hold() {
+        let program = "
+            (: wrap (-> $t (Box $t)))
+            (: Holder (-> Atom (Box Expression)))
+            (= (wrap $x) (Holder $x))
+            (= (untyped) value)
+            !(metta (wrap (untyped)) (Box Expression) &self)
+        ";
+        assert_eq!(run_program(program), Ok(vec![vec![expr!("Holder" "value")]]));
+    }
+
+    #[test]
     fn metta_interpret_single_atom_with_two_types() {
         let result = run_program("(: a A) (: a B) !(metta a %Undefined% &self)");
         assert_eq!(result, Ok(vec![vec![expr!("a")]]));
