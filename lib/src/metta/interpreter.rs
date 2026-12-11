@@ -1197,7 +1197,9 @@ fn wildcard_type(typ: &Atom) -> bool {
 }
 
 fn match_types(space: &DynSpace, type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
-    if wildcard_type(type1) || wildcard_type(type2) {
+    // A type matches an identical type, even one containing a grounded atom
+    // whose custom matching refuses itself, such as an empty space.
+    if wildcard_type(type1) || wildcard_type(type2) || type1 == type2 {
         Ok(once(bindings))
     } else {
         match match_types_with_conversion(space, type1, type2, &bindings, match_reducted_types,

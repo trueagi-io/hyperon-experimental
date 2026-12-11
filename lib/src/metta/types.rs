@@ -1169,6 +1169,11 @@ impl Iterator for ExpressionTypes<'_> {
 /// assert_eq!(bindings, vec![ bind!{ t: expr!("A") } ]);
 /// ```
 pub fn match_reducted_types(left: &Atom, right: &Atom) -> matcher::MatchResultIter {
+    // A type matches an identical type, even one containing a grounded atom
+    // whose custom matching refuses itself, such as an empty space.
+    if left == right {
+        return Box::new(std::iter::once(matcher::Bindings::new()));
+    }
     if !has_undefined_type(left) && !has_undefined_type(right) {
         return matcher::match_atoms(left, right);
     }
