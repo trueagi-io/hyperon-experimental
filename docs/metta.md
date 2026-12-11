@@ -439,6 +439,23 @@ return $result
 
 #### Check if function type is applicable (check_if_function_type_is_applicable)
 
+Check each typing of the arguments against the corresponding parameter
+types. Matching the parts of a type constructor can bind its variables.
+An application such as `(F $b)` can compute the same type at different
+indices. Where other constraints can still determine its index, leave that
+equality pending, even when matching the written applications could choose
+an index immediately.
+
+After checking the arguments, resolve each pending equality as its
+variables become known. When no further equality can be decided by
+conversion, try each syntactic match that can supply bindings for the
+remaining comparisons in its group of shared variables. This keeps
+syntactically valid open types and the typings supported by different
+bindings from the arguments. It does not search for arbitrary inputs to
+a type-level function. Report an unresolved or incompatible equality at
+its original argument position. These checks do not change evaluation
+order.
+
 ```
 Input:
 - $atom - function call to check
@@ -454,21 +471,31 @@ if <number of arguments in $func_type> != <number of arguments in $atom>:
     return [Err((Error $atom IncorrectNumberOfArguments), $bindings)]
 
 $errors = []
-$results = [$bindings]
+$results = [($bindings, [])]
 for $idx in range(1, len($atom)):
     $arg = $atom[$idx]
     $next = []
     for $r in $results:
-        $check = check_argument_type($arg, $func_type[$idx], $space, $r)
+        $check = check_argument_type($arg, $func_type[$idx], $space, $r.bindings)
         for $c in $check:
             if $c ~ Err($t):
-                $errors += [(Error $atom (BadArgType ($idx - 1) $func_type[$idx] $t))]
-            if $c ~ Ok($b):
-                $next += [$b]
+                $errors += [(Error $atom (BadArgType $idx $func_type[$idx] $t))]
+            if $c ~ Ok($b, $pending):
+                # $pending: the equalities a later argument may decide
+                $next += [($b, $r.pending + $pending)]
     $results = $next
 
-$next = []
+# decide the pending equalities as the bindings now allow
+$resolved = []
 for $r in $results:
+    for $solution in solve_pending($r.pending, $r.bindings):
+        if $solution ~ Ok($b):
+            $resolved += [$b]
+        else:
+            $errors += [$solution.error]
+
+$next = []
+for $r in $resolved:
     $matched = match_types($expected_type, $func_type.last, $space, $r)
     if matched == []:
         $errors += [(Error $atom (BadType $expected_type $func_type.last))]
@@ -492,16 +519,17 @@ Input:
 - $bindings - current variable bindings
 
 Output:
-- [Err(Type) | Ok(Bindings)]
+- [Err(Type) | Ok(Bindings, PendingEqualities)]
 
 $actual_types = <list of the types of the $argument from the $space>
 $result = []
 for $t in $actual_types:
-    $matched = match_types($expected_type, $t, $space, $bindings)
+    $matches = <match $expected_type and $t under $bindings,
+                deferring dependent comparisons as described above>
     if $matches == []:
         $result += [Err($t)]
     else:
-        $result += [Ok($m) for $m in $matches]
+        $result += [Ok($b, $pending) for ($b, $pending) in $matches]
 return $result
 ```
 
