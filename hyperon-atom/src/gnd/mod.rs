@@ -2,6 +2,7 @@ pub mod str;
 pub mod number;
 pub mod bool;
 
+use std::any::TypeId;
 use std::rc::Rc;
 
 use super::*;
@@ -93,15 +94,28 @@ pub fn gnd_eq(a: &dyn GroundedAtom, b: &dyn GroundedAtom) -> bool {
     if a.eq_gnd(b) {
         return true
     }
-    if a.type_() != b.type_() {
+    // eq_gnd already compared values with the same native primitive representation.
+    // Foreign grounded atoms can share a wrapper and still need serialization.
+    let type_id = a.type_id();
+    if type_id == b.type_id()
+        && (type_id == TypeId::of::<CustomGroundedAtom<Str>>()
+            || type_id == TypeId::of::<CustomGroundedAtom<Number>>()
+            || type_id == TypeId::of::<CustomGroundedAtom<Bool>>()
+            || type_id == TypeId::of::<CustomGroundedAtom<LargeInteger>>())
+    {
+        return false;
+    }
+    let typ = a.type_();
+    if typ != b.type_() {
         return false
     }
-    if a.type_() == ATOM_TYPE_STRING {
-        Str::try_from(a).unwrap() == Str::try_from(b).unwrap()
-    } else if a.type_() == ATOM_TYPE_NUMBER {
-        Number::try_from(a).unwrap() == Number::try_from(b).unwrap()
-    } else if a.type_() == ATOM_TYPE_BOOL {
-        Bool::try_from(a).unwrap() == Bool::try_from(b).unwrap()
+    if typ == ATOM_TYPE_STRING {
+        matches!((Str::try_from(a), Str::try_from(b)), (Ok(a), Ok(b)) if a == b)
+    } else if typ == ATOM_TYPE_NUMBER {
+        matches!((NumberValue::try_from(a), NumberValue::try_from(b)),
+                 (Ok(a), Ok(b)) if a == b)
+    } else if typ == ATOM_TYPE_BOOL {
+        matches!((Bool::try_from(a), Bool::try_from(b)), (Ok(a), Ok(b)) if a == b)
     } else {
         false
     }

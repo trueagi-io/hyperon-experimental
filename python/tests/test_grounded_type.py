@@ -5,6 +5,22 @@ import hyperonpy as hp
 
 class GroundedTypeTest(unittest.TestCase):
 
+    def test_big_integers_cross_the_python_boundary_exactly(self):
+        metta = MeTTa(env_builder=Environment.test_env())
+        # These exceed Python's default decimal-string conversion limit.
+        value = (1 << 20000) + 37
+        metta.register_atom("wide-positive", ValueAtom(value))
+        metta.register_atom("wide-negative", ValueAtom(-value))
+        self.assertEqual(GroundedAtom(hp.atom_int(value)).get_object().value, value)
+
+        results = metta.run("!(+ wide-positive 1) !(- wide-negative 1) !(+ wide-positive wide-negative)")
+        self.assertEqual(len(results), 3)
+        for atoms, expected in zip(results, (value + 1, -value - 1, 0)):
+            self.assertEqual(len(atoms), 1)
+            actual = atoms[0].get_object().value
+            self.assertIs(type(actual), int)
+            self.assertEqual(actual, expected)
+
     def test_apply_type(self):
         metta = MeTTa(env_builder=Environment.test_env())
         self.assertEqual(

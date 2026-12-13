@@ -135,8 +135,10 @@ impl ModuleLoader for RandomModLoader {
 fn random_int(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("random-int expects three arguments: random generator, number (start) and number (end)");
     let generator = args.get(0).ok_or_else(arg_error)?.into();
-    let start: i64 = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
-    let end: i64 = args.get(2).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+    let start = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?
+        .to_i64().ok_or("random-int start is outside the i64 range")?;
+    let end = args.get(2).and_then(NumberValue::from_atom).ok_or_else(arg_error)?
+        .to_i64().ok_or("random-int end is outside the i64 range")?;
     let generator = Atom::as_gnd::<RandomGenerator>(generator).ok_or("random-int expects a random generator as its argument")?;
     let range = start..end;
     if range.is_empty() {
@@ -148,8 +150,8 @@ fn random_int(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
 fn random_float(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("random-float expects three arguments: random generator, number (start) and number (end)");
     let generator = args.get(0).ok_or_else(arg_error)?.into();
-    let start: f64 = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
-    let end: f64 = args.get(2).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+    let start: f64 = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
+    let end: f64 = args.get(2).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
     let generator = Atom::as_gnd::<RandomGenerator>(generator).ok_or("random-float expects a random generator as its argument")?;
     let range = start..end;
     if range.is_empty() {
@@ -161,7 +163,8 @@ fn random_float(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
 fn set_random_seed(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("set-random-seed expects two arguments: random generator and number (seed)");
     let generator = args.get(0).ok_or_else(arg_error)?.into();
-    let seed: i64 = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+    let seed = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?
+        .to_i64().ok_or("random seed is outside the i64 range")?;
     let generator = Atom::as_gnd::<RandomGenerator>(generator).ok_or("set-random-seed expects a random generator as its argument")?;
     generator.reseed_from_u64(seed as u64);
     Ok(vec![UNIT_ATOM])
@@ -169,7 +172,8 @@ fn set_random_seed(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
 
 fn new_random_generator(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("new-random-generator expects one argument: number (seed)");
-    let seed: i64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+    let seed = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?
+        .to_i64().ok_or("random seed is outside the i64 range")?;
     let new_generator = RandomGenerator::from_seed_u64(seed as u64);
     Ok(vec![Atom::gnd(new_generator)])
 }

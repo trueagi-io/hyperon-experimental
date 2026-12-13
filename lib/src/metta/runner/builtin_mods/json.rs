@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use hyperon_atom::{Atom, ExecError, gnd::GroundedFunctionAtom, ExpressionAtom};
 use crate::metta::{ARROW_SYMBOL, ATOM_TYPE_ATOM};
 use crate::space::grounding::GroundingSpace;
@@ -7,11 +8,13 @@ use crate::metta::runner::{Metta, ModuleLoader, RunContext};
 use crate::metta::runner::modules::MettaMod;
 use hyperon_atom::gnd::str::ATOM_TYPE_STRING;
 use hyperon_atom::gnd::str::Str;
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+use serde_json::value::RawValue;
 use serde_json::Value;
 use hyperon_space::ATOM_TYPE_SPACE;
 use crate::metta::runner::DynSpace;
 use hyperon_atom::gnd::bool::*;
-use hyperon_atom::gnd::number::{Number, ATOM_TYPE_NUMBER};
+use hyperon_atom::gnd::number::{Number, NumberValue, ATOM_TYPE_NUMBER};
 use std::io::Write;
 
 pub static JSON_METTA: &'static str = include_str!("json.metta");
@@ -147,12 +150,13 @@ fn encode_atom<W: Write>(writer: &mut W, input: &Atom) -> Result<(), JSONError> 
         Atom::Grounded(gnd) => {
             let typ = gnd.type_();
             if typ == ATOM_TYPE_NUMBER {
-                let val = Number::from_atom(input).unwrap();
+                let val = NumberValue::from_atom(input).unwrap();
                 match val {
-                    Number::Integer(i) => serde_json::to_writer(writer, &i)
+                    NumberValue::Small(Number::Integer(i)) => serde_json::to_writer(writer, &i)
                         .map_err(|err| JSONError::Runtime(format!("Encode integer failed: {}", err))),
-                    Number::Float(f) => serde_json::to_writer(writer, &f)
+                    NumberValue::Small(Number::Float(f)) => serde_json::to_writer(writer, &f)
                         .map_err(|err| JSONError::Runtime(format!("Encode float failed: {}", err))),
+                    NumberValue::BigInt(i) => Ok(write!(writer, "{}", i.as_ref())?),
                 }
             } else if typ == ATOM_TYPE_SPACE {
                 encode_dictspace(writer, &input)
@@ -197,79 +201,170 @@ fn json_encode(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     Ok(vec![Atom::gnd(Str::from_string(json))])
 }
 
-fn decode_value(v: &Value) -> Result<Atom, ExecError> {
-    match v {
-        Value::Array(_) => {match decode_array(v.as_array().unwrap()) {
-            Ok(atom) => Ok(atom),
-            Err(err) => Err(err),
-        }},
-        Value::Null => Ok(Atom::sym("null")),
-        Value::Bool(_) => Ok(Atom::gnd(Bool(v.as_bool().unwrap()))),
-        Value::String(_) => {
-            let decoded_string = v.to_string();
-            if decoded_string.starts_with("\"sym!:") {
-                let slice = &decoded_string[6..decoded_string.len() - 1];
-                Ok(Atom::sym(slice))
+fn json_decode_error(error: serde_json::Error) -> ExecError {
+    ExecError::from(format!("Failed to decode string. Reason: {error}"))
+}
+
+fn decode_string(value: &str) -> Atom {
+    let text = serde_json::to_string(value).expect("serializing a JSON string");
+    if let Some(name) = text.strip_prefix("\"sym!:") {
+        Atom::sym(&name[..name.len() - 1])
+    } else if let Some(name) = text.strip_prefix("\"var!:") {
+        Atom::var(&name[..name.len() - 1])
+    } else {
+        Atom::gnd(Str::from_string(text))
+    }
+}
+
+// None means that a float may be a rounded integer. Its original token is
+// needed to tell an integer literal from a floating-point literal.
+fn decode_value(value: Value) -> Option<Atom> {
+    match value {
+        Value::Array(values) => {
+            let mut atoms = Vec::with_capacity(values.len());
+            for value in values {
+                atoms.push(decode_value(value)?);
             }
-            else if decoded_string.starts_with("\"var!:") {
-                let slice = &decoded_string[6..decoded_string.len() - 1];
-                Ok(Atom::var(slice))
+            Some(Atom::expr(atoms))
+        },
+        Value::Object(values) => {
+            let mut space = GroundingSpace::new();
+            for (key, value) in values {
+                space.add(Atom::expr([Atom::gnd(Str::from_string(key)), decode_value(value)?]));
             }
-            else {
-                Ok(Atom::gnd(Str::from_string(v.to_string())))
+            Some(Atom::gnd(DynSpace::new(space)))
+        },
+        Value::Null => Some(Atom::sym("null")),
+        Value::Bool(value) => Some(Atom::gnd(Bool(value))),
+        Value::String(value) => Some(decode_string(&value)),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Some(Atom::gnd(Number::Integer(integer)))
+            } else if let Some(integer) = number.as_u64() {
+                Some(Atom::from(NumberValue::from(integer)))
+            } else {
+                let float = number.as_f64()?;
+                // In particular, an integer just below i64::MIN can round
+                // to i64::MIN as an f64.
+                (float.abs() < -(i64::MIN as f64)).then(|| Atom::gnd(Number::Float(float)))
             }
         },
-        Value::Object(_) => {match decode_object(&v.clone()) {
-            Ok(atom) => Ok(atom),
-            Err(err) => Err(err),
-        }},
-        Value::Number(_) => {
-            if v.is_i64() {
-                Ok(Atom::gnd(Number::Integer(v.as_i64().unwrap())))
+    }
+}
+
+// Keep duplicate members until their values have been checked. Deserializing
+// raw members into a map would discard an invalid earlier value unread.
+struct RawObject<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for RawObject<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = RawObject<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
             }
-            else if v.is_f64() {
-                Ok(Atom::gnd(Number::Float(v.as_f64().unwrap())))
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(RawObject(entries))
             }
-            else {
-                Err(ExecError::from("Currently u64 type is not supported"))
+        }
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+enum ExactValue {
+    Scalar(Atom),
+    Array(Vec<ExactValue>),
+    Object(BTreeMap<String, ExactValue>),
+}
+
+impl ExactValue {
+    fn into_atom(self) -> Atom {
+        match self {
+            Self::Scalar(atom) => atom,
+            Self::Array(values) => Atom::expr(values.into_iter().map(Self::into_atom).collect::<Vec<_>>()),
+            Self::Object(values) => {
+                let mut space = GroundingSpace::new();
+                for (key, value) in values {
+                    space.add(Atom::expr([Atom::gnd(Str::from_string(key)), value.into_atom()]));
+                }
+                Atom::gnd(DynSpace::new(space))
+            },
+        }
+    }
+}
+
+// Keep each number's lexeme. Build spaces after every JSON value has been
+// checked so the values of overwritten members never enter an index.
+fn decode_exact_value(value: &RawValue, depth: u8) -> Result<ExactValue, ExecError> {
+    let text = value.get();
+    let first = text.as_bytes()[0];
+    // A borrowed RawValue has no recursive Value tree. Keep serde_json's
+    // ordinary nesting limit while decoding its children.
+    if depth == 127 && matches!(first, b'[' | b'{') {
+        return Err(ExecError::from("Failed to decode string. Reason: recursion limit exceeded"));
+    }
+
+    match first {
+        b'[' => {
+            let children: Vec<&RawValue> = serde_json::from_str(text).map_err(json_decode_error)?;
+            let elements = children.into_iter()
+                .map(|child| decode_exact_value(child, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+            Ok(ExactValue::Array(elements))
+        },
+        b'{' => {
+            let RawObject(entries) = serde_json::from_str(text).map_err(json_decode_error)?;
+            let mut children = BTreeMap::new();
+            for (key, child) in entries {
+                children.insert(key, decode_exact_value(child, depth + 1)?);
             }
+            Ok(ExactValue::Object(children))
+        },
+        b'n' => Ok(ExactValue::Scalar(Atom::sym("null"))),
+        b't' | b'f' => Ok(ExactValue::Scalar(Atom::gnd(Bool(first == b't')))),
+        b'"' => {
+            let value: String = serde_json::from_str(text).map_err(json_decode_error)?;
+            Ok(ExactValue::Scalar(decode_string(&value)))
+        },
+        _ => {
+            let atom = if text == "-0" || text.contains(['.', 'e', 'E']) {
+                serde_json::from_str::<f64>(text).map(|float| Atom::gnd(Number::Float(float)))
+                    .map_err(json_decode_error)
+            } else {
+                NumberValue::from_int_str(text).map(Atom::from).map_err(ExecError::from)
+            }?;
+            Ok(ExactValue::Scalar(atom))
         },
     }
 }
 
-fn decode_object(obj: &Value) -> Result<Atom, ExecError> {
-    let dict = obj.as_object().unwrap();
-    let keys = dict.keys();
-    let mut space = GroundingSpace::new();
-    for key in keys {
-        let value = dict.get(key).unwrap();
-        match decode_value(value) {
-            Ok(decoded) => space.add(Atom::expr([Atom::gnd(Str::from_string(key.clone())), decoded])),
-            Err(err) => return Err(err)
-        }
-    }
-    Ok(Atom::gnd(DynSpace::new(space)))
+fn decode_exact_json(text: &str) -> Result<Atom, ExecError> {
+    let value = serde_json::from_str::<&RawValue>(text).map_err(json_decode_error)?;
+    Ok(decode_exact_value(value, 0)?.into_atom())
 }
-
-fn decode_array(arr: &Vec<Value>) -> Result<Atom, ExecError> {
-    let mut res: Vec<Atom> = vec![];
-    for val in arr {
-        match decode_value(val) {
-            Ok(atom) => res.push(atom),
-            Err(err) => return Err(err)
-        }
-    }
-    Ok(Atom::expr(res))
-}
-
 
 fn json_decode(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("json-decode expects string to decode as input");
     let input = args.get(0).and_then(Str::from_atom).ok_or_else(arg_error)?;
-    match &serde_json::from_str(input.as_str()) {
-        Ok(decoded) => Ok(vec![decode_value(decoded)?]),
-        Err(e) => Err(ExecError::from(format!("Failed to decode string. Reason: {}", e))),
-    }
+    let text = input.as_str();
+    let value = match serde_json::from_str::<Value>(text) {
+        Ok(value) => match decode_value(value) {
+            Some(value) => value,
+            None => decode_exact_json(text)?,
+        },
+        // An integer can exceed even the f64 range. serde_json exposes
+        // NumberOutOfRange through Display and classifies it as syntax.
+        Err(error) if error.is_syntax() && error.to_string().starts_with("number out of range") =>
+            decode_exact_json(text).map_err(|_| json_decode_error(error))?,
+        Err(error) => return Err(json_decode_error(error)),
+    };
+    Ok(vec![value])
 }
 
 #[cfg(test)]
@@ -315,6 +410,62 @@ mod tests {
             vec![UNIT_ATOM],
             vec![UNIT_ATOM],
         ]));
+    }
+
+    #[test]
+    fn json_preserves_wide_integer_values() {
+        let program = r#"
+            !(import! &self json)
+            !(assertEqual (json-decode "18446744073709551615") 18446744073709551615)
+            !(assertEqual (json-encode 340282366920938463463374607431768211456)
+                          "340282366920938463463374607431768211456")
+            !(assertEqual (json-decode "[-340282366920938463463374607431768211457, 1e3]")
+                          (-340282366920938463463374607431768211457 1000.0))
+            !(assertEqual (let $object (json-decode "{\"$serde_json::private::Number\": 9223372036854775808}")
+                               (get-keys $object))
+                          "$serde_json::private::Number")
+            !(assertEqual (let $number (json-decode "-0") (json-encode $number)) "-0.0")
+            !(assertEqual (json-decode "100000000000000000000") 100000000000000000000)
+            !(assertEqual (json-decode "-9223372036854775809") -9223372036854775809)
+            !(assertEqual (let $number (json-decode "1e20") (json-encode $number)) (json-encode 1e20))
+            !(assertEqual (let $number (json-decode "9.3e18") (json-encode $number)) (json-encode 9.3e18))
+            !(assertEqual
+                (let $array (json-decode "[100000000000000000000,1e20,9.3e18,-0]") (json-encode $array))
+                (json-encode (100000000000000000000 1e20 9.3e18 -0.0)))
+        "#;
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM]; 11]));
+    }
+
+    #[test]
+    fn json_preserves_an_integer_beyond_the_float_range() {
+        let integer = format!("1{}", "0".repeat(400));
+        let program = format!(r#"
+            !(import! &self json)
+            !(assertEqual (let $number (json-decode "{integer}") (json-encode $number)) "{integer}")
+        "#);
+        assert_eq!(run_program(&program), Ok(vec![vec![UNIT_ATOM]; 2]));
+    }
+
+    #[test]
+    fn json_reports_the_original_parse_error() {
+        use super::{json_decode, json_decode_error, Atom, Str, Value};
+
+        let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+        let wide = format!("1{}", "0".repeat(400));
+        let overwritten_string = format!(r#"{{"wide":{wide},"key":"\uD800","key":1}}"#);
+        let overwritten_nested = format!(r#"{{"wide":{wide},"key":{nested},"key":1}}"#);
+        for text in [
+            "[1,]",
+            "1e309",
+            r#"{"key":1e309,"key":1}"#,
+            &nested,
+            &overwritten_string,
+            &overwritten_nested,
+        ] {
+            let error = serde_json::from_str::<Value>(text).unwrap_err();
+            assert_eq!(json_decode(&[Atom::gnd(Str::from_string(text.into()))]),
+                Err(json_decode_error(error)));
+        }
     }
 
     #[cfg(feature="benchmark")]

@@ -1,4 +1,5 @@
 use std::hash::{DefaultHasher, Hasher};
+use num_bigint::BigInt;
 
 /// Serial module defines an API to implement serialization/deserialization of the
 /// grounded atoms. The serialization API can be used for saving grounded atoms to
@@ -23,6 +24,8 @@ pub trait Serializer {
     fn serialize_bool(&mut self, _v: bool) -> Result { Err(Error::NotSupported) }
     /// Serialize i64 value.
     fn serialize_i64(&mut self, _v: i64) -> Result { Err(Error::NotSupported) }
+    /// Serialize an arbitrary-precision integer.
+    fn serialize_bigint(&mut self, _v: &BigInt) -> Result { Err(Error::NotSupported) }
     /// Serialize f64 value.
     fn serialize_f64(&mut self, _v: f64) -> Result { Err(Error::NotSupported) }
     /// Serialize string value.
@@ -46,6 +49,7 @@ impl PrivHasher for DefaultHasher {}
 impl<H: PrivHasher> Serializer for H {
     fn serialize_bool(&mut self, v: bool) -> Result { Ok(self.write_u8(v as u8)) }
     fn serialize_i64(&mut self, v: i64) -> Result { Ok(self.write_i64(v)) }
+    fn serialize_bigint(&mut self, v: &BigInt) -> Result { Ok(std::hash::Hash::hash(v, self)) }
     fn serialize_f64(&mut self, v: f64) -> Result { Ok(self.write_i64(f64::to_bits(v).cast_signed())) }
     fn serialize_str(&mut self, v: &str) -> Result { Ok(v.bytes().for_each(|b| self.write_u8(b))) }
 }
@@ -54,6 +58,7 @@ impl<H: PrivHasher> Serializer for H {
 impl Serializer for String {
     fn serialize_bool(&mut self, v: bool) -> Result { Ok(self.push_str(&*v.to_string())) }
     fn serialize_i64(&mut self, v: i64) -> Result { Ok(self.push_str(&*v.to_string())) }
+    fn serialize_bigint(&mut self, v: &BigInt) -> Result { Ok(self.push_str(&v.to_string())) }
     fn serialize_f64(&mut self, v: f64) -> Result { Ok(self.push_str(&*v.to_string())) }
     fn serialize_str(&mut self, v: &str) -> Result { Ok(self.push_str(v)) }
 }
@@ -62,6 +67,7 @@ impl Serializer for String {
 impl Serializer for Vec<u8> {
     fn serialize_bool(&mut self, v: bool) -> Result { Ok(self.push(v as u8)) }
     fn serialize_i64(&mut self, v: i64) -> Result { Ok(self.extend(v.to_le_bytes())) }
+    fn serialize_bigint(&mut self, v: &BigInt) -> Result { Ok(self.extend(v.to_signed_bytes_le())) }
     fn serialize_f64(&mut self, v: f64) -> Result { Ok(self.extend(v.to_le_bytes())) }
     fn serialize_str(&mut self, v: &str) -> Result { Ok(self.extend(v.bytes())) }
 }
@@ -72,6 +78,7 @@ pub struct NullSerializer();
 impl Serializer for NullSerializer {
     fn serialize_bool(&mut self, _v: bool) -> Result { Ok(()) }
     fn serialize_i64(&mut self, _v: i64) -> Result { Ok(()) }
+    fn serialize_bigint(&mut self, _v: &BigInt) -> Result { Ok(()) }
     fn serialize_f64(&mut self, _v: f64) -> Result { Ok(()) }
     fn serialize_str(&mut self, _v: &str) -> Result { Ok(()) }
 }

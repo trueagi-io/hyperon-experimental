@@ -4,12 +4,10 @@ use crate::metta::*;
 use crate::metta::text::Tokenizer;
 use crate::metta::types::{AtomType, get_atom_types, get_meta_type};
 use hyperon_atom::matcher::atoms_are_equivalent;
-use hyperon_common::multitrie::{MultiTrie, TrieKey, TrieToken};
 use super::{grounded_op, regex};
 use hyperon_atom::gnd::number::*;
 
 use std::convert::TryInto;
-use std::hash::{DefaultHasher, Hasher};
 
 #[derive(Clone, Debug)]
 pub struct UniqueAtomOp {}
@@ -85,79 +83,19 @@ impl Grounded for IntersectionAtomOp {
     }
 }
 
-fn atom_to_trie_key(atom: &Atom) -> TrieKey<SymbolAtom> {
-    fn fill_key(atom: &Atom, tokens: &mut Vec<TrieToken<SymbolAtom>>) {
-        match atom {
-            Atom::Symbol(sym) => tokens.push(TrieToken::Exact(sym.clone())),
-            Atom::Expression(expr) => {
-                tokens.push(TrieToken::LeftPar);
-                expr.children().iter().for_each(|child| fill_key(child, tokens));
-                tokens.push(TrieToken::RightPar);
-            },
-            Atom::Grounded(g) if g.as_grounded().as_match().is_none() => {
-                // TODO: Adding Hash on grounded atoms matched by equality is
-                // required in order to make TrieToken::Exact be generated for
-                // them.
-                let mut h = DefaultHasher::new();
-                match (*g).serialize(&mut h) {
-                    Ok(()) => { tokens.push(TrieToken::Exact(SymbolAtom::new(h.finish().to_string().into()))) }
-                    Err(_) => { tokens.push(TrieToken::Wildcard) }
-                }
-            }
-            _ => tokens.push(TrieToken::Wildcard),
-        }
-    }
-
-    let mut tokens = Vec::new();
-    fill_key(atom, &mut tokens);
-    TrieKey::from(tokens)
-}
-
-
 impl CustomExecute for IntersectionAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("intersection expects and executable LHS and RHS atom");
         let mut lhs: Vec<Atom> = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?.children().into();
         let rhs = TryInto::<&ExpressionAtom>::try_into(args.get(1).ok_or_else(arg_error)?)?.children();
 
-        let mut rhs_index: MultiTrie<SymbolAtom, Vec<usize>> = MultiTrie::new();
-        for (index, rhs_item) in rhs.iter().enumerate() {
-            let k = atom_to_trie_key(&rhs_item);
-            // FIXME this should
-            // a) use a mutable value endpoint which the MultiTrie does not support atm
-            // b) use a linked list, which Rust barely supports atm
-            let r = rhs_index.get(&k).next();
-            match r.cloned() {
-                Some(bucket) => {
-                    rhs_index.remove(&k, &bucket);
-                    let mut nbucket = bucket;
-                    nbucket.push(index);
-                    let nbucket = nbucket;
-                    rhs_index.insert(k, nbucket);
-                }
-                None => { rhs_index.insert(k, vec![index]) }
-            }
-        }
-
+        // Consume each equal RHS occurrence once, retaining LHS order and values.
+        // Variables are compared by identity, not matched as trie wildcards.
+        let mut used = vec![false; rhs.len()];
         lhs.retain(|candidate| {
-            let k = atom_to_trie_key(candidate);
-            let r = rhs_index.get(&k).next();
-            match r.cloned() {
-                None => { false }
-                Some(bucket) => {
-                    match bucket.iter().position(|item| &rhs[*item] == candidate) {
-                        None => { false }
-                        Some(i) => {
-                            rhs_index.remove(&k, &bucket);
-                            if bucket.len() > 1 {
-                                let mut nbucket = bucket;
-                                nbucket.remove(i);
-                                rhs_index.insert(k, nbucket);
-                            }
-                            true
-                        }
-                    }
-                }
+            match rhs.iter().enumerate().find(|(i, r)| !used[*i] && *r == candidate) {
+                Some((i, _)) => { used[i] = true; true }
+                None => false,
             }
         });
 
@@ -184,18 +122,7 @@ impl CustomExecute for MaxAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("max-atom expects one argument: expression");
         let expr = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?;
-        let children = expr.children();
-        if children.is_empty() {
-            Err(ExecError::from("Empty expression"))
-        } else {
-            children.into_iter().fold(Ok(f64::NEG_INFINITY), |res, x| {
-                match (res, Number::from_atom(x)) {
-                    (res @ Err(_), _) => res,
-                    (_, None) => Err(ExecError::from(format!("Only numbers are allowed in expression: {}", expr))),
-                    (Ok(max), Some(x)) => Ok(f64::max(max, x.into())),
-                }
-            })
-        }.map(|max| vec![Atom::gnd(Number::Float(max))])
+        numeric_extreme(expr, std::cmp::Ordering::Greater, f64::max, f64::NEG_INFINITY)
     }
 }
 
@@ -218,19 +145,33 @@ impl CustomExecute for MinAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("min-atom expects one argument: expression");
         let expr = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?;
-        let children = expr.children();
-        if children.is_empty() {
-            Err(ExecError::from("Empty expression"))
-        } else {
-            children.into_iter().fold(Ok(f64::INFINITY), |res, x| {
-                match (res, Number::from_atom(x)) {
-                    (res @ Err(_), _) => res,
-                    (_, None) => Err(ExecError::from(format!("Only numbers are allowed in expression: {}", expr))),
-                    (Ok(min), Some(x)) => Ok(f64::min(min, x.into())),
-                }
-            })
-        }.map(|min| vec![Atom::gnd(Number::Float(min))])
+        numeric_extreme(expr, std::cmp::Ordering::Less, f64::min, f64::INFINITY)
     }
+}
+
+fn numeric_extreme(expr: &ExpressionAtom, order: std::cmp::Ordering,
+                    float_op: fn(f64, f64) -> f64, identity: f64)
+                    -> Result<Vec<Atom>, ExecError> {
+    let mut numbers = expr.children().iter().map(|atom| {
+        NumberValue::from_atom(atom).ok_or_else(||
+            ExecError::from(format!("Only numbers are allowed in expression: {expr}")))
+    });
+    let mut best = numbers.next().ok_or("Empty expression")??;
+    if matches!(best, NumberValue::Small(Number::Float(n)) if n.is_nan()) {
+        best = NumberValue::Small(Number::Float(identity));
+    }
+    let mut wide = matches!(best, NumberValue::BigInt(_));
+    for next in numbers {
+        let next = next?;
+        wide |= matches!(next, NumberValue::BigInt(_));
+        if best.is_float() || next.is_float() {
+            best = NumberValue::Small(Number::Float(float_op(best.into(), next.into())));
+        } else if next.partial_cmp(&best) == Some(order) {
+            best = next;
+        }
+    }
+    let result = if wide { Atom::from(best) } else { Atom::gnd(Number::Float(best.into())) };
+    Ok(vec![result])
 }
 
 #[derive(Clone, Debug)]
@@ -276,8 +217,9 @@ impl CustomExecute for IndexAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("index-atom expects two arguments: expression and atom");
         let children = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?.children();
-        let index = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
-        match children.get(Into::<i64>::into(index) as usize) {
+        let index = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
+        let index = index.to_i64().and_then(|n| usize::try_from(n).ok());
+        match index.and_then(|n| children.get(n)) {
             Some(atom) => Ok(vec![atom.clone()]),
             None => Err(ExecError::from("Index is out of bounds")),
         }
@@ -305,44 +247,12 @@ impl CustomExecute for SubtractionAtomOp {
         let mut lhs: Vec<Atom> = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?.children().into();
         let rhs = TryInto::<&ExpressionAtom>::try_into(args.get(1).ok_or_else(arg_error)?)?.children();
 
-        let mut rhs_index: MultiTrie<SymbolAtom, Vec<usize>> = MultiTrie::new();
-        for (index, rhs_item) in rhs.iter().enumerate() {
-            let k = atom_to_trie_key(&rhs_item);
-            // FIXME this should
-            // a) use a mutable value endpoint which the MultiTrie does not support atm
-            // b) use a linked list, which Rust barely supports atm
-            let r = rhs_index.get(&k).next();
-            match r.cloned() {
-                Some(bucket) => {
-                    rhs_index.remove(&k, &bucket);
-                    let mut nbucket = bucket;
-                    nbucket.push(index);
-                    let nbucket = nbucket;
-                    rhs_index.insert(k, nbucket);
-                }
-                None => { rhs_index.insert(k, vec![index]) }
-            }
-        }
-
+        // Consume each equal RHS occurrence once; keep unmatched LHS values.
+        let mut used = vec![false; rhs.len()];
         lhs.retain(|candidate| {
-            let k = atom_to_trie_key(candidate);
-            let r = rhs_index.get(&k).next();
-            match r.cloned() {
-                None => { true }
-                Some(bucket) => {
-                    match bucket.iter().position(|item| &rhs[*item] == candidate) {
-                        None => { true }
-                        Some(i) => {
-                            rhs_index.remove(&k, &bucket);
-                            if bucket.len() > 1 {
-                                let mut nbucket = bucket;
-                                nbucket.remove(i);
-                                rhs_index.insert(k, nbucket);
-                            }
-                            false
-                        }
-                    }
-                }
+            match rhs.iter().enumerate().find(|(i, r)| !used[*i] && *r == candidate) {
+                Some((i, _)) => { used[i] = true; false }
+                None => true,
             }
         });
 
@@ -365,7 +275,7 @@ impl GetTypeOp {
 
 impl Grounded for GetTypeOp {
     fn type_(&self) -> Atom {
-        Atom::expr([ARROW_SYMBOL, ATOM_TYPE_ATOM, ATOM_TYPE_UNDEFINED])
+        Atom::expr([ARROW_SYMBOL, ATOM_TYPE_ATOM, ATOM_TYPE_ATOM])
     }
 
     fn as_execute(&self) -> Option<&dyn CustomExecute> {
@@ -383,10 +293,13 @@ impl CustomExecute for GetTypeOp {
             None => Ok(&self.space),
         }?;
         let types = get_atom_types(space, atom);
-        if types.iter().all(AtomType::is_error) {
+        if types.iter().any(AtomType::is_search_limit) {
+            Ok(types.into_iter().filter(AtomType::is_search_limit).map(AtomType::into_error_unchecked).collect())
+        } else if types.iter().all(AtomType::is_error) {
             Ok(vec![EMPTY_SYMBOL])
         } else {
-            Ok(types.into_iter().filter(AtomType::is_valid).map(AtomType::into_atom).collect())
+            Ok(types.into_iter().filter(AtomType::is_valid)
+                .map(|typ| crate::metta::types::reduce_type(space, typ.as_atom())).collect())
         }
     }
 }
@@ -438,7 +351,9 @@ impl CustomExecute for GetTypeSpaceOp {
         let atom = args.get(1).ok_or_else(arg_error)?;
         log::debug!("GetTypeSpaceOp::execute: space: {}, atom: {}", space, atom);
         let types = get_atom_types(space, atom);
-        if types.iter().all(AtomType::is_error) {
+        if types.iter().any(AtomType::is_search_limit) {
+            Ok(types.into_iter().filter(AtomType::is_search_limit).map(AtomType::into_error_unchecked).collect())
+        } else if types.iter().all(AtomType::is_error) {
             Ok(vec![EMPTY_SYMBOL])
         } else {
             Ok(types.into_iter().filter(AtomType::is_valid).map(AtomType::into_atom).collect())
@@ -674,19 +589,6 @@ mod tests {
     }
 
     #[test]
-    fn index_atom_to_key() {
-        assert_eq!(atom_to_trie_key(&Atom::sym("A")), TrieKey::from([TrieToken::Exact(SymbolAtom::new("A".into()))]));
-        assert_eq!(atom_to_trie_key(&Atom::value(1)), TrieKey::from([TrieToken::Wildcard]));
-        assert_eq!(atom_to_trie_key(&Atom::var("a")), TrieKey::from([TrieToken::Wildcard]));
-        assert_eq!(atom_to_trie_key(&expr!("A" "B")), TrieKey::from([
-                TrieToken::LeftPar,
-                TrieToken::Exact(SymbolAtom::new("A".into())),
-                TrieToken::Exact(SymbolAtom::new("B".into())),
-                TrieToken::RightPar
-        ]));
-    }
-
-    #[test]
     fn intersection_op() {
         let intersection_op = IntersectionAtomOp{};
         let actual = intersection_op.execute(&mut vec![expr!(
@@ -745,6 +647,96 @@ mod tests {
             )]).unwrap();
         assert_eq_no_order!(actual,
                    vec![expr!(("A" ("B" "C")) ("f" "g") ("f" "g") ("P" "b"))]);
+    }
+
+    #[test]
+    fn multiset_ops_preserve_variable_identity_and_left_order() {
+        let x = Atom::var("x");
+        let other_x = Atom::Variable(VariableAtom::new_id("x", 1));
+        let lhs = Atom::expr([x.clone(), sym!("A"), other_x.clone(), x.clone(), sym!("B")]);
+        let rhs = Atom::expr([sym!("B"), x.clone(), sym!("A")]);
+
+        assert_eq!(IntersectionAtomOp{}.execute(&[lhs.clone(), rhs.clone()]).unwrap(),
+            vec![Atom::expr([x.clone(), sym!("A"), sym!("B")])]);
+        assert_eq!(SubtractionAtomOp{}.execute(&[lhs, rhs]).unwrap(),
+            vec![Atom::expr([other_x, x])]);
+    }
+
+    #[test]
+    fn multiset_ops_keep_all_variable_members_in_every_rhs_order() {
+        use itertools::Itertools;
+
+        let members = vec![sym!("A"), Atom::var("x"), sym!("B"), Atom::var("y"), sym!("C")];
+        let lhs = Atom::expr(members.clone());
+        for order in members.into_iter().permutations(5) {
+            let rhs = Atom::expr(order);
+            assert_eq!(IntersectionAtomOp{}.execute(&[lhs.clone(), rhs.clone()]).unwrap(),
+                vec![lhs.clone()], "RHS: {rhs}");
+            assert_eq!(SubtractionAtomOp{}.execute(&[lhs.clone(), rhs.clone()]).unwrap(),
+                vec![expr!()], "RHS: {rhs}");
+        }
+    }
+
+    #[test]
+    fn multiset_ops_consume_numeric_duplicates_once() {
+        let lhs = expr!({Number::Integer(2)} {Number::Float(1.0)} {Number::Integer(1)}
+            {Number::Float(-0.0)} {Number::Integer(2)});
+        let rhs = expr!({Number::Integer(0)} {Number::Integer(1)} {Number::Integer(2)});
+
+        assert_eq!(IntersectionAtomOp{}.execute(&[lhs.clone(), rhs.clone()]).unwrap(),
+            vec![expr!({Number::Integer(2)} {Number::Float(1.0)} {Number::Float(-0.0)})]);
+        assert_eq!(SubtractionAtomOp{}.execute(&[lhs, rhs]).unwrap(),
+            vec![expr!({Number::Integer(1)} {Number::Integer(2)})]);
+    }
+
+    #[test]
+    fn multiset_ops_use_grounded_equality_instead_of_serialization() {
+        #[derive(Clone, Debug)]
+        struct NumericAlias(i64);
+
+        // Equal grounded values may have different numeric encodings.
+        impl PartialEq for NumericAlias {
+            fn eq(&self, _: &Self) -> bool { true }
+        }
+        impl std::fmt::Display for NumericAlias {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "alias:{}", self.0)
+            }
+        }
+        impl Grounded for NumericAlias {
+            fn type_(&self) -> Atom { ATOM_TYPE_NUMBER }
+            fn serialize(&self, serializer: &mut dyn hyperon_atom::serial::Serializer)
+                -> hyperon_atom::serial::Result {
+                serializer.serialize_i64(self.0)
+            }
+        }
+
+        let first = Atom::gnd(NumericAlias(1));
+        let equal = Atom::gnd(NumericAlias(3));
+        assert_eq!(first, equal);
+        let lhs = Atom::expr([first.clone(), first]);
+        let rhs = Atom::expr([equal]);
+
+        for result in [IntersectionAtomOp{}.execute(&[lhs.clone(), rhs.clone()]).unwrap(),
+            SubtractionAtomOp{}.execute(&[lhs, rhs]).unwrap()] {
+            let output = <&ExpressionAtom>::try_from(&result[0]).unwrap().children();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].as_gnd::<NumericAlias>().unwrap().0, 1);
+        }
+    }
+
+    #[test]
+    fn multiset_ops_preserve_empty_and_disjoint_results() {
+        for (lhs, rhs, common, remaining) in [
+            (expr!(), expr!(), expr!(), expr!()),
+            (expr!("A" "A"), expr!(), expr!(), expr!("A" "A")),
+            (expr!(), Atom::expr([sym!("A")]), expr!(), expr!()),
+            (Atom::expr([sym!("A")]), Atom::expr([sym!("B")]), expr!(), Atom::expr([sym!("A")])),
+        ] {
+            assert_eq!(IntersectionAtomOp{}.execute(&[lhs.clone(), rhs.clone()]).unwrap(),
+                vec![common]);
+            assert_eq!(SubtractionAtomOp{}.execute(&[lhs, rhs]).unwrap(), vec![remaining]);
+        }
     }
 
     #[test]

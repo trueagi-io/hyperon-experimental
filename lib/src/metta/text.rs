@@ -866,9 +866,8 @@ mod tests {
     #[test]
     fn test_error_from_tokenizer() {
         //NOTE: This test relies on an intentional bug in the regex, so that it will accept an invalid
-        // float.  However it could be hit in legitimate cases, such as an integer that overflows the
-        // type's capacity before we implement bigint, or any type where the representation's actual
-        // contours can't be captured by a regex.
+        // float. In general, a token constructor can reject text even when the
+        // token regex accepts it.
         let mut tokenizer = Tokenizer::new();
         tokenizer.register_fallible_token(Regex::new(r"[\-\+]?\d+.\d+").unwrap(),
             |token| Ok(Atom::gnd(hyperon_atom::gnd::number::Number::from_float_str(token)?))
