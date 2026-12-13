@@ -862,7 +862,7 @@
     (@param "Return value's description in form of (@return Description)")
     (@param "Type notation without -> starting symbol e.g. (Atom Atom %Undefined%)")))
   (@return "United list of params and return value each augmented with its type. E.g. (((@param (@type Atom) (@desc Description)) (@param (@type Atom) (@desc Description2))) (@return (@type Atom) (@desc Description)))"))
-(: get-doc-params (-> Expression Atom Expression (Expression Atom)))
+(: get-doc-params (-> Expression Atom Expression Expression))
 (= (get-doc-params $params $ret $types)
   (let $head-type (car-atom $types)
   (let $tail-types (cdr-atom $types)

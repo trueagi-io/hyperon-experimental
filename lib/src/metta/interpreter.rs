@@ -1151,18 +1151,7 @@ fn metta_impl(args: Atom, bindings: Bindings) -> MettaResult {
         // applies to it, as to any other value. A type variable demands the
         // type which is its value; one without a value takes the type of the
         // expression, as it does from an expression evaluated here.
-        Atom::Expression(e) if e.is_evaluated() => {
-            let demand = match &typ {
-                Atom::Variable(var) => bindings.value(var).cloned().unwrap_or(typ),
-                _ => typ,
-            };
-            if demand == ATOM_TYPE_UNDEFINED || demand == ATOM_TYPE_ATOM
-                    || demand == ATOM_TYPE_EXPRESSION {
-                once((return_atom(atom), bindings))
-            } else {
-                type_cast(space, atom, demand, bindings)
-            }
-        },
+        Atom::Expression(e) if e.is_evaluated() => check_expression_value(space, atom, typ, bindings),
         Atom::Expression(_) => {
             let var = Atom::Variable(VariableAtom::new("x").make_unique());
             let res = Atom::Variable(VariableAtom::new("res").make_unique());
@@ -1172,6 +1161,21 @@ fn metta_impl(args: Atom, bindings: Bindings) -> MettaResult {
                 ])
             ]), bindings))
         }
+    }
+}
+
+// Checking a delivered expression does not run it again. A free type
+// variable can still learn the expression's type.
+fn check_expression_value(space: Atom, atom: Atom, typ: Atom, bindings: Bindings) -> MettaResult {
+    let demand = match &typ {
+        Atom::Variable(var) => bindings.value(var).cloned().unwrap_or(typ),
+        _ => typ,
+    };
+    if demand == ATOM_TYPE_UNDEFINED || demand == ATOM_TYPE_ATOM
+            || demand == ATOM_TYPE_EXPRESSION || atom_is_error(&atom) {
+        once((return_atom(atom), bindings))
+    } else {
+        type_cast(space, atom, demand, bindings)
     }
 }
 
@@ -1434,7 +1438,7 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
                 let result = Atom::Variable(VariableAtom::new("result").make_unique());
                 once((
                     Atom::expr([CHAIN_SYMBOL, call_native!(interpret_tuple, Atom::expr([expr.clone(), space.clone()])), reduced.clone(),
-                        Atom::expr([CHAIN_SYMBOL, call_native!(metta_call, Atom::expr([reduced, expr_typ.clone(), space.clone()])), result.clone(),
+                        Atom::expr([CHAIN_SYMBOL, call_native!(metta_tuple_call, Atom::expr([reduced, expr_typ.clone(), space.clone()])), result.clone(),
                             return_atom(result)
                         ])
                     ]), bindings.clone()))
@@ -1747,6 +1751,14 @@ fn return_on_error(args: Atom, bindings: Bindings) -> MettaResult {
 }
 
 fn metta_call(args: Atom, bindings: Bindings) -> MettaResult {
+    metta_call_with_return(args, bindings, metta_call_return::<false>)
+}
+
+fn metta_tuple_call(args: Atom, bindings: Bindings) -> MettaResult {
+    metta_call_with_return(args, bindings, metta_call_return::<true>)
+}
+
+fn metta_call_with_return(args: Atom, bindings: Bindings, finish: NativeFunc) -> MettaResult {
     let (atom, typ, space) = match_atom!{
         args ~ [atom, typ, space]
             if space.as_gnd::<DynSpace>().is_some() => (atom, typ, space),
@@ -1771,23 +1783,28 @@ fn metta_call(args: Atom, bindings: Bindings) -> MettaResult {
             // analyze the expression again and may call grounded op instead of
             // matching.
             Atom::expr([CHAIN_SYMBOL, Atom::expr([EVALC_SYMBOL, atom.clone(), space.clone()]), result.clone(),
-                Atom::expr([CHAIN_SYMBOL, call_native!(metta_call_return, Atom::expr([atom, result, typ, space])), ret.clone(),
+                Atom::expr([CHAIN_SYMBOL, call_native_atom(finish, "metta_call_return", Atom::expr([atom, result, typ, space])), ret.clone(),
                     return_atom(ret)
                 ])
             ]), bindings))
     }
 }
 
-fn metta_call_return(args: Atom, bindings: Bindings) -> MettaResult {
+fn metta_call_return<const TUPLE: bool>(args: Atom, bindings: Bindings) -> MettaResult {
     let (atom, result, typ, space) = match_atom!{
         args ~ [atom, result, typ, space]
             if space.as_gnd::<DynSpace>().is_some() => (atom, result, typ, space),
         _ => {
             let error = format!("expected args: (atom result type space), found: {}", args);
-            return once((return_atom(error_msg(call_native!(metta_call_return, args), error)), bindings));
+            return once((return_atom(error_msg(call_native_atom(metta_call_return::<TUPLE>, "metta_call_return", args), error)), bindings));
         }
     };
     if NOT_REDUCIBLE_SYMBOL == result {
+        // Only now do we know the tuple is the delivered value. A call
+        // which reduced to a different expression still needs evaluation.
+        if TUPLE {
+            return check_expression_value(space, atom, typ, bindings);
+        }
         once((return_atom(atom), bindings))
     } else if EMPTY_SYMBOL == result {
         once((return_atom(EMPTY_SYMBOL), bindings))
@@ -1809,6 +1826,20 @@ mod tests {
     use crate::space::grounding::metta_space;
     use hyperon_common::assert_eq_no_order;
     use hyperon_macros::metta;
+
+    #[test]
+    fn computed_tuple_meets_the_argument_type() {
+        let run = |program: &str| crate::metta::runner::run_program(program);
+        let mismatch = Ok(vec![vec![metta_atom("(Error (a a) (BadType Number (Number Number)))")]]);
+        assert_eq!(run("(: a Number) (= (mk $x) ($x $x)) !(+ (mk a) 1)"), mismatch);
+        assert_eq!(run("(: a Number) !(+ (let $v (a a) $v) 1)"), mismatch);
+        assert_eq!(run("(: a Number) (= (echo-pair $x) $x) !(+ (echo-pair (a a)) 1)"), mismatch);
+        assert_eq!(run("(: a Number) (= (bp (a a)) ok)
+                        (= (f $x) (chain (eval (bp $x)) $_ $x)) !(+ (f $z) 1)"), mismatch);
+        assert_eq!(run("(: a Number) (= (mk $x) ($x $x)) (: want (-> (Number Number) Symbol))
+                        (= (want $x) accepted) !(want (mk a))"),
+            Ok(vec![vec![metta_atom("accepted")]]));
+    }
 
     #[test]
     fn interpret_atom_evaluate_incorrect_args() {
